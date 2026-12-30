@@ -17,7 +17,7 @@ public class WebbedShooterAbility : CharacterAbility
     [SerializeField, Range(0f, 0.5f)] private float irregularity = 0.2f;
     [SerializeField, Range(5f, 100f)] private float range = 30f;
     [Tooltip("How fast the anchors fly (m/s). Lower lets you watch the web open.")]
-    [SerializeField] private float shotSpeed = 35f;
+    [SerializeField] private float shotSpeed = 70f;
     [SerializeField] private float cooldown = 0.4f;
     [SerializeField] private LayerMask attachMask = ~0;
     [Tooltip("Where the anchors leave the body (x = right, y = up, z = forward).")]
