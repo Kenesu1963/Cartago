@@ -32,6 +32,10 @@ public class CharacterData : ScriptableObject
     [Tooltip("How many jumps you get before you must land. 1 = normal jump, 2 = double jump, 3 = triple jump.")]
     [SerializeField] private int maxJumps = 1;
 
+    [Tooltip("Press jump while facing a wall up close to stick to it and crawl.")]
+    [SerializeField] private bool canWallCrawl = false;
+
+    public bool CanWallCrawl => canWallCrawl;
     public string CharacterId => characterId;
     public string DisplayName => string.IsNullOrEmpty(displayName) ? characterId : displayName;
     public Color AccentColor => accentColor;

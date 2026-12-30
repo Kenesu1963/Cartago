@@ -18,3 +18,4 @@ MonoBehaviour:
   weight: 4
   jumpHeight: 3
   maxJumps: 2
+  canWallCrawl: 1

@@ -108,6 +108,14 @@ public class AbilitySystem : MonoBehaviour
 
         characterIndex = index;
 
+        // Edo (the one with Web Swing) also gets the Web Shooter, no Inspector setup needed.
+        if (character != null && character.GetComponent<WebSwingAbility>() != null
+            && character.GetComponent<WebShooterAbility>() == null)
+            character.AddComponent<WebShooterAbility>();
+        if (character != null && character.GetComponent<WebSwingAbility>() != null
+            && character.GetComponent<WebbedShooterAbility>() == null)
+            character.AddComponent<WebbedShooterAbility>();
+
         abilities.Clear();
         if (character != null)
             abilities.AddRange(character.GetComponents<CharacterAbility>());

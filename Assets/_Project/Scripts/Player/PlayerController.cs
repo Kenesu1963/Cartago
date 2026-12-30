@@ -18,7 +18,8 @@ public interface IMovementOverride
 /// Third-person movement: camera-relative WASD / left stick, run, crouch, slide, multi-jump,
 /// weight-based gravity, and Marvel Rivals style facing (the body turns to face where the camera looks).
 ///
-/// RUN      Hold Shift (L3 on gamepad) while moving. Same for every character.
+/// RUN      Press Shift (L3 on gamepad) to switch running on or off. Same for every character.
+/// WALL     Characters with Can Wall Crawl (Edo) stick to walls. See PlayerController.WallCrawl.cs.
 /// CROUCH   Hold Ctrl (B on gamepad). Shrinks the collider and the hitbox, slower movement.
 ///          You only stand up when there is room above your head.
 /// SLIDE    Press Ctrl while running (moving fast on the ground). A burst of speed that fades out.
@@ -36,7 +37,7 @@ public interface IMovementOverride
 /// </summary>
 [RequireComponent(typeof(CharacterController))]
 [RequireComponent(typeof(PlayerInputHandler))]
-public class PlayerController : MonoBehaviour
+public partial class PlayerController : MonoBehaviour
 {
     [Header("References (auto-found if empty)")]
     [SerializeField] private PlayerInputHandler input;
@@ -57,7 +58,7 @@ public class PlayerController : MonoBehaviour
     [Tooltip("How quickly you slow down in the air with no input (m/s²). Low = long glides. Set it high (60) for the old stop-instantly feel.")]
     [SerializeField] private float airDrag = 1.5f;
 
-    [Header("Run (hold Shift)")]
+    [Header("Run (press Shift to toggle)")]
     [Tooltip("Walking speed is multiplied by this while running. Same for every character.")]
     [SerializeField] private float runSpeedMultiplier = 1.6f;
 
@@ -129,6 +130,7 @@ public class PlayerController : MonoBehaviour
     private float standHeight;
     private Vector3 standCenter;
     private bool isRunning;
+    private bool runToggled;
     private bool isCrouching;
     private bool isSliding;
     private float groundSpeedMultiplier = 1f;
@@ -227,6 +229,9 @@ public class PlayerController : MonoBehaviour
     {
         float dt = Time.deltaTime;
 
+        if (input.Run.WasPressedThisFrame())
+            runToggled = !runToggled;
+
         // ---- Input (camera-relative)
         Quaternion cameraYaw = Quaternion.Euler(0f, cameraTransform.eulerAngles.y, 0f);
         Vector2 moveInput = Vector2.ClampMagnitude(input.Move, 1f);
@@ -262,6 +267,15 @@ public class PlayerController : MonoBehaviour
         }
 
         jumpBufferTimer = input.Jump.WasPressedThisFrame() ? jumpBufferTime : Mathf.Max(0f, jumpBufferTimer - dt);
+
+        // ---- Wall crawl: while on a wall it replaces all other movement
+        if (UpdateWallCrawl(data, moveInput, jumpHeight, currentGravity, dt))
+        {
+            UpdateControllerShape(dt);
+            RotateBody(cameraYaw, wishDirection, dt);
+            UpdateStanceBlends(dt);
+            return;
+        }
 
         // ---- Velocity: either an ability is in control, or normal movement
         bool overridden = IsMovementOverridden;
@@ -409,7 +423,7 @@ public class PlayerController : MonoBehaviour
         // Running is decided on the ground and kept while airborne (momentum).
         if (grounded)
         {
-            isRunning = input.Run.IsPressed() && hasMoveInput && !isCrouching && !isSliding;
+            isRunning = runToggled && hasMoveInput && !isCrouching && !isSliding;
             groundSpeedMultiplier = isCrouching ? crouchSpeedMultiplier : (isRunning ? runSpeedMultiplier : 1f);
         }
     }
@@ -488,7 +502,9 @@ public class PlayerController : MonoBehaviour
     {
         Quaternion targetRotation;
 
-        if (isSliding)
+        if (isOnWall)
+            targetRotation = Quaternion.LookRotation(new Vector3(-wallNormal.x, 0f, -wallNormal.z), Vector3.up); // face the wall
+        else if (isSliding)
             targetRotation = Quaternion.LookRotation(slideDirection, Vector3.up); // slide feet-first, facing the way you travel
         else if (faceCameraDirection)
             targetRotation = cameraYaw;
