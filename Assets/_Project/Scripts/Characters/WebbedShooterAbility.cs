@@ -2,40 +2,33 @@ using System.Collections.Generic;
 using UnityEngine;
 
 /// <summary>
-/// Edo's Webbed Shooter. Right click (left trigger) fires every anchor at once, spread around the crosshair.
-/// The anchors are invisible projectiles that open the web as they fly. It wraps over whatever is in the way
-/// and stays tight across gaps (see SpiderWebDrape). Anchors with nothing to stick to are left out.
+/// Edo's Webbed Shooter. Tap right click (left trigger) for a regular web, or hold up to 3 seconds for a wider one.
+/// Anchors stick to what is around the crosshair and the silk settles between them (see SpiderSilk).
 /// </summary>
 [DefaultExecutionOrder(-10)]
 public class WebbedShooterAbility : CharacterAbility
 {
     [Header("Shot")]
-    [SerializeField, Range(3, 16)] private int anchorCount = 8;
-    [Tooltip("How wide the anchors spread around the crosshair (degrees from the center).")]
-    [SerializeField, Range(2f, 45f)] private float spreadAngle = 12f;
-    [Tooltip("Random variation in the spread, so no two webs are the same (0 = perfectly round).")]
-    [SerializeField, Range(0f, 0.5f)] private float irregularity = 0.2f;
-    [SerializeField, Range(5f, 100f)] private float range = 30f;
-    [Tooltip("How fast the anchors fly (m/s). Lower lets you watch the web open.")]
+    [SerializeField, Range(6, 16)] private int anchorCount = 8;
+    [Tooltip("Web radius for a tap (m).")]
+    [SerializeField] private float tapRadius = 1.8f;
+    [Tooltip("Web radius when fully charged (m). The web never grows past this.")]
+    [SerializeField] private float chargedRadius = 4f;
+    [Tooltip("Seconds of holding to reach the full size.")]
+    [SerializeField] private float maxChargeTime = 3f;
+    [Tooltip("An anchor farther than this from the web's center does not attach (m).")]
+    [SerializeField] private float maxAnchorReach = 7f;
+    [SerializeField, Range(5f, 150f)] private float range = 100f;
+    [Tooltip("How fast the web flies (m/s).")]
     [SerializeField] private float shotSpeed = 70f;
     [SerializeField] private float cooldown = 0.4f;
     [SerializeField] private LayerMask attachMask = ~0;
     [Tooltip("Where the anchors leave the body (x = right, y = up, z = forward).")]
     [SerializeField] private Vector3 handOffset = new Vector3(0.25f, 1.35f, 0.3f);
 
-    [Header("Wrapping")]
-    [Tooltip("Grid detail between two anchors. Higher follows edges more closely.")]
-    [SerializeField, Range(2, 12)] private int columnsPerSide = 7;
-    [Tooltip("Grid detail from the center to the edge.")]
-    [SerializeField, Range(4, 32)] private int rows = 18;
-    [Tooltip("How fully the web is pulled tight. Higher is tighter but costs more when you shoot.")]
-    [SerializeField, Range(50, 1000)] private int tightening = 400;
-
     [Header("Web")]
     [Tooltip("The oldest web disappears after this many.")]
     [SerializeField] private int maxWebs = 5;
-    [Tooltip("Meters between rings.")]
-    [SerializeField] private float ringSpacing = 0.3f;
     [SerializeField] private float threadWidth = 0.02f;
     [SerializeField] private Color silkColor = new Color(0.93f, 0.95f, 1f, 0.9f);
 
@@ -44,24 +37,25 @@ public class WebbedShooterAbility : CharacterAbility
         public GameObject root;
         public Mesh mesh;
         public MeshRenderer renderer;
-        public float travelled;
-        public readonly SpiderWebDrape drape = new SpiderWebDrape();
+        public readonly SpiderSilk silk = new SpiderSilk();
     }
 
     private readonly List<Web> webs = new List<Web>();
-    private readonly List<Vector2> corners = new List<Vector2>();
     private readonly RaycastHit[] hits = new RaycastHit[32];
     private Web flying;
     private float cooldownTimer;
+    private bool charging;
+    private float chargeTime;
 
     private PlayerController player;
     private PlayerInputHandler input;
     private Camera aimCamera;
     private Material material;
-    private MaterialPropertyBlock block;
 
     protected override string DefaultName => "Webbed Shooter";
-    public override bool IsBusy => flying != null;
+    public override bool IsBusy => charging || flying != null;
+
+    private float Charge => Mathf.InverseLerp(0.2f, maxChargeTime, chargeTime); // under 0.2 s counts as a tap
 
     private void Awake()
     {
@@ -69,16 +63,15 @@ public class WebbedShooterAbility : CharacterAbility
         input = GetComponentInParent<PlayerInputHandler>();
         aimCamera = Camera.main;
 
-        Shader shader = Resources.Load<Shader>("Shaders/SpiderWeb");
+        Shader shader = Shader.Find("Sprites/Default");
         if (player == null || input == null || aimCamera == null || shader == null)
         {
-            Debug.LogError("WebbedShooterAbility: needs the Player, a MainCamera and Resources/Shaders/SpiderWeb.shader.", this);
+            Debug.LogError("WebbedShooterAbility: needs the Player, a MainCamera and the Sprites/Default shader.", this);
             enabled = false;
             return;
         }
 
         material = new Material(shader);
-        block = new MaterialPropertyBlock();
     }
 
     private void OnEnable()
@@ -90,8 +83,10 @@ public class WebbedShooterAbility : CharacterAbility
     {
         if (player != null) player.ReleaseAimButton(this);
 
-        // Switching character mid-flight: the web lands at once.
-        if (flying != null && flying.root != null) Advance(float.MaxValue);
+        charging = false;
+
+        // Switching character: the web in flight is dropped.
+        if (flying != null && flying.root != null) { webs.Remove(flying); Remove(flying); }
         flying = null;
     }
 
@@ -108,61 +103,64 @@ public class WebbedShooterAbility : CharacterAbility
 
         cooldownTimer -= Time.deltaTime;
 
-        if (flying == null && cooldownTimer <= 0f && input.Aim.WasPressedThisFrame())
-            Shoot();
+        if (Time.timeScale <= 0f) charging = false; // a menu opened: don't fire
+
+        if (!charging && flying == null && cooldownTimer <= 0f && input.Aim.WasPressedThisFrame())
+        {
+            charging = true;
+            chargeTime = 0f;
+        }
+        else if (charging)
+        {
+            chargeTime = Mathf.Min(chargeTime + Time.deltaTime, maxChargeTime);
+            if (!input.Aim.IsPressed())
+            {
+                charging = false;
+                Shoot(Mathf.Lerp(tapRadius, chargedRadius, Charge));
+            }
+        }
 
         if (flying != null)
-            Advance(shotSpeed * Time.deltaTime);
+            {
+            flying.silk.Simulate(flying.mesh, Time.deltaTime, Probe);
+            if (flying.silk.Done)
+            {
+                if (!flying.silk.Attached) { webs.Remove(flying); Remove(flying); }
+                flying = null;
+            }
+        }
     }
 
-    private void Shoot()
+    private void OnGUI()
     {
-        Ray ray = aimCamera.ViewportPointToRay(new Vector3(0.5f, 0.5f, 0f));
+        if (!charging || Charge <= 0f) return;
+
+        // Charge bar under the crosshair
+        var bar = new Rect(Screen.width * 0.5f - 40f, Screen.height * 0.5f + 24f, 80f, 6f);
+        Color previous = GUI.color;
+        GUI.color = new Color(0f, 0f, 0f, 0.5f);
+        GUI.DrawTexture(bar, Texture2D.whiteTexture);
+        GUI.color = Color.white;
+        bar.width *= Charge;
+        GUI.DrawTexture(bar, Texture2D.whiteTexture);
+        GUI.color = previous;
+    }
+
+    private void Shoot(float radius)
+    {
+        Ray aim = aimCamera.ViewportPointToRay(new Vector3(0.5f, 0.5f, 0f));
         Vector3 hand = player.transform.TransformPoint(handOffset);
-        float reach = Vector3.Distance(ray.origin, hand) + range;
 
-        Vector3 aimPoint = Nearest(ray, reach, out RaycastHit aimed) ? aimed.point : ray.GetPoint(reach);
-        Quaternion toAim = Quaternion.LookRotation(aimPoint - hand);
-
-        corners.Clear();
-        for (int i = 0; i < anchorCount; i++)
-        {
-            float around = (i + Random.Range(-irregularity, irregularity)) * Mathf.PI * 2f / anchorCount;
-            float outward = spreadAngle * (1f + Random.Range(-irregularity, irregularity));
-            float size = Mathf.Tan(Mathf.Min(outward, 60f) * Mathf.Deg2Rad);
-            corners.Add(new Vector2(Mathf.Cos(around), Mathf.Sin(around)) * size);
-        }
-
-        Web web = CreateWeb();
-        if (!web.drape.Build(web.mesh, hand, toAim, corners, columnsPerSide, rows, tightening, Probe))
-        {
-            webs.Remove(web); // fewer than 3 anchors had something to stick to
-            Remove(web);
-            return;
-        }
-
-        web.renderer.enabled = true;
-        block.SetColor("_Color", silkColor);
-        block.SetFloat("_Width", threadWidth);
-        block.SetFloat("_Rings", Mathf.Max(2, Mathf.RoundToInt(web.drape.AverageRadius / Mathf.Max(0.05f, ringSpacing))));
-        web.renderer.SetPropertyBlock(block);
-
-        flying = web;
+        flying = CreateWeb();
+        flying.silk.Launch(flying.mesh, hand, aim, range, radius, maxAnchorReach, anchorCount,
+                           shotSpeed, threadWidth, silkColor, Probe);
+        flying.renderer.enabled = true;
         cooldownTimer = cooldown;
     }
 
-    private float Probe(Vector3 origin, Vector3 direction)
+    private bool Probe(Vector3 origin, Vector3 direction, float distance, out RaycastHit hit)
     {
-        return Nearest(new Ray(origin, direction), range, out RaycastHit hit) ? hit.distance : -1f;
-    }
-
-    /// <summary>Moves the invisible projectiles forward.</summary>
-    private void Advance(float step)
-    {
-        flying.travelled = Mathf.Min(flying.travelled + Mathf.Min(step, 1000f), flying.drape.Longest);
-        flying.drape.Fly(flying.mesh, flying.travelled);
-
-        if (flying.travelled >= flying.drape.Longest) flying = null;
+        return Nearest(new Ray(origin, direction), distance, out hit);
     }
 
     private bool Nearest(Ray ray, float distance, out RaycastHit nearest)

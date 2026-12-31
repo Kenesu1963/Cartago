@@ -1,239 +1,279 @@
-using System;
 using System.Collections.Generic;
 using UnityEngine;
+using UnityEngine.Rendering;
 
 /// <summary>
-/// A web that drapes over geometry and stays tight across empty space.
-///
-/// The web is a fine grid. Each grid point flies along its own line from the hand, so it can't end up behind
-/// whatever that line hits. Within that limit every point is pulled flat against its neighbours, like a
-/// stretched sheet: it rests on whatever sticks out and spans straight across gaps and corners.
+/// A web made of real threads.
+/// 1. Anchors are shot from the hand and stick to whatever they hit, at whatever depth.
+/// 2. The web is strung between those real points, so it spans gaps and is never flattened.
+/// 3. Wherever something pokes into it, the threads lie on that surface and stretch tight from there.
 /// </summary>
 public class SpiderWebDrape
 {
-    /// <summary>Casts from the hand. Returns the distance to the first surface, or a negative number if none.</summary>
-    public delegate float Probe(Vector3 origin, Vector3 direction);
+    /// <summary>Casts a ray and reports the first surface.</summary>
+    public delegate bool Probe(Vector3 origin, Vector3 direction, float distance, out RaycastHit hit);
 
-    private const float Lift = 0.03f;     // keeps threads just in front of surfaces (m)
-    private const float Relaxation = 1.6f;
+    private const float Lift = 0.03f;       // keeps threads just in front of surfaces (m)
+    private const float MaxGap = 170f;      // no web across a missing section wider than this (degrees)
+    private const int ColumnsPerSlice = 5;  // points along each piece of ring
+    private const int StepsPerRing = 3;     // points along a spoke between two rings
+    private const int Sides = 3;            // a thread is a thin three sided tube
 
-    private Vector3 origin;
-    private Vector3[] rays;   // position of a grid point = origin + ray * depth
-    private float[] depths;
-    private int[] vertexNode; // which grid point each mesh vertex follows
+    // How far an anchor may search outward or inward for something to hold (times the wanted radius).
+    private static readonly float[] Search = { 1f, 1.2f, 0.8f, 1.4f, 0.6f, 1.6f, 0.4f };
+
+    private Vector3 hand, forward;
+    private float growDistance, thickness;
+    private Vector3[] nodes;              // final position of every point of the web
+    private readonly List<Vector2Int> threads = new List<Vector2Int>(); // pairs of points joined by silk
     private Vector3[] vertices;
 
-    public float Longest { get; private set; }     // the farthest any point has to fly (m)
-    public float AverageRadius { get; private set; }
+    public float Longest { get; private set; }   // how far the web has to fly (m)
+    public bool Attached { get; private set; }   // false: it flies and vanishes
 
-    /// <param name="corners">
-    /// The outer anchors, in order around the aim direction, as sideways offsets per meter of depth.
-    /// Anchors that hit nothing are left out by this method.
-    /// </param>
-    public bool Build(Mesh mesh, Vector3 from, Quaternion aim, IReadOnlyList<Vector2> corners,
-                      int columnsPerSide, int rows, int iterations, Probe probe)
+    public void Build(Mesh mesh, Vector3 from, Ray aim, float reach, float radius, int anchorCount, float irregularity,
+                      float cling, float ringSpacing, float threadWidth, Color color, float grow, Probe probe)
     {
-        origin = from;
+        hand = from;
+        thickness = threadWidth * 0.5f;
 
-        var anchors = new List<Vector2>();
-        foreach (Vector2 c in corners)
-            if (probe(origin, (aim * new Vector3(c.x, c.y, 1f)).normalized) >= 0f) anchors.Add(c);
+        Vector3 target = probe(aim.origin, aim.direction, reach, out RaycastHit aimed) ? aimed.point : aim.GetPoint(reach);
+        Quaternion view = Quaternion.LookRotation(aim.direction);
 
-        int sides = anchors.Count;
-        if (sides < 3) return false;
+        // ---- 1. Shoot the anchors
+        var angles = new float[anchorCount];
+        var wanted = new float[anchorCount];
+        var found = new List<(int index, Vector3 point, float depth)>();
 
-        int columns = sides * columnsPerSide;
-        int count = 1 + rows * columns; // center first, then ring by ring
-        int Node(int row, int column) => row == 0 ? 0 : 1 + (row - 1) * columns + (column + columns) % columns;
-
-        var flat = new Vector2[count];
-        for (int m = 0; m < columns; m++)
+        for (int i = 0; i < anchorCount; i++)
         {
-            int side = m / columnsPerSide;
-            Vector2 edge = Vector2.Lerp(anchors[side], anchors[(side + 1) % sides], (m % columnsPerSide) / (float)columnsPerSide);
-            for (int k = 1; k <= rows; k++) flat[Node(k, m)] = edge * (k / (float)rows);
-        }
+            angles[i] = (i + Random.Range(-irregularity, irregularity)) * Mathf.PI * 2f / anchorCount;
+            wanted[i] = radius * (1f + Random.Range(-irregularity, irregularity));
+            Vector3 side = view * new Vector3(Mathf.Cos(angles[i]), Mathf.Sin(angles[i]), 0f);
 
-        // "Nearness" is 1 / depth. On a flat surface it changes evenly across the web, so flat stays flat.
-        rays = new Vector3[count];
-        var limit = new float[count];
-        for (int i = 0; i < count; i++)
-        {
-            rays[i] = aim * new Vector3(flat[i].x, flat[i].y, 1f);
-            float distance = probe(origin, rays[i].normalized);
-            limit[i] = distance < 0f ? 0f : rays[i].magnitude / Mathf.Max(distance, 0.3f);
-        }
-
-        // Who pulls on whom
-        var neighbours = new int[count][];
-        var weights = new float[count][];
-        for (int k = 0; k <= rows; k++)
-        {
-            for (int m = 0; m < (k == 0 ? 1 : columns); m++)
+            foreach (float scale in Search)
             {
-                int node = Node(k, m);
-                if (k == 0)
-                {
-                    neighbours[node] = new int[columns];
-                    for (int c = 0; c < columns; c++) neighbours[node][c] = Node(1, c);
-                }
-                else if (k < rows)
-                {
-                    neighbours[node] = new[] { Node(k + 1, m), Node(k, m + 1), Node(k - 1, m), Node(k, m - 1) };
-                }
-                else if (m % columnsPerSide != 0) // outer thread between two anchors
-                {
-                    neighbours[node] = new[] { Node(k, m - 1), Node(k, m + 1) };
-                }
-                else
-                {
-                    continue; // an anchor: stays where it hit
-                }
-                weights[node] = Balance(flat, node, neighbours[node]);
+                Vector3 direction = (target + side * (wanted[i] * scale) - hand).normalized;
+                if (!probe(hand, direction, reach, out RaycastHit hit)) continue;
+
+                found.Add((i, hit.point + hit.normal * Lift, Vector3.Dot(hit.point - hand, aim.direction)));
+                break;
             }
         }
 
-        // Pull tight, never letting a point pass through what is behind it.
-        float start = 0f;
-        for (int s = 0; s < sides; s++) start += limit[Node(rows, s * columnsPerSide)] / sides;
-
-        var nearness = new float[count];
-        for (int i = 0; i < count; i++)
-            nearness[i] = neighbours[i] == null ? limit[i] : Mathf.Max(limit[i], start);
-
-        for (int pass = 0; pass < iterations; pass++)
+        // Keep the group of anchors that landed at a similar distance; strays would stretch the web.
+        float window = Mathf.Max(2f, radius * 1.5f);
+        float bestStart = 0f;
+        int bestCount = 0;
+        foreach (var first in found)
         {
-            for (int i = 0; i < count; i++)
+            int inside = 0;
+            foreach (var other in found)
+                if (other.depth >= first.depth && other.depth <= first.depth + window) inside++;
+
+            if (inside > bestCount || (inside == bestCount && first.depth < bestStart))
             {
-                if (neighbours[i] == null) continue;
+                bestCount = inside;
+                bestStart = first.depth;
+            }
+        }
+        found.RemoveAll(a => a.depth < bestStart || a.depth > bestStart + window);
 
-                float pulled = 0f;
-                for (int n = 0; n < neighbours[i].Length; n++)
-                    pulled += weights[i][n] * nearness[neighbours[i][n]];
+        var anchors = new List<Vector3>();
+        var order = new List<float>();
+        float depth = 0f;
+        foreach (var a in found)
+        {
+            anchors.Add(a.point);
+            order.Add(angles[a.index]);
+            depth += a.depth / found.Count;
+        }
 
-                nearness[i] = Mathf.Max(limit[i], nearness[i] + (pulled - nearness[i]) * Relaxation);
+        Attached = anchors.Count >= 3 && Slices(order) >= 2;
+
+        Vector3 center;
+        if (Attached)
+        {
+            // Under the crosshair, at the depth of the anchors (in mid air when crossing a gap).
+            float along = (depth - Vector3.Dot(aim.origin - hand, aim.direction));
+            center = aim.GetPoint(along);
+        }
+        else // nothing to hold: a plain round web that flies on
+        {
+            center = target;
+            anchors.Clear();
+            order.Clear();
+            for (int i = 0; i < anchorCount; i++)
+            {
+                anchors.Add(target + view * new Vector3(Mathf.Cos(angles[i]), Mathf.Sin(angles[i]), 0f) * wanted[i]);
+                order.Add(angles[i]);
             }
         }
 
-        depths = new float[count];
-        Longest = 0f;
-        for (int i = 0; i < count; i++)
+        // ---- 2. String the web between them
+        float size = 0f;
+        foreach (Vector3 a in anchors) size += Vector3.Distance(a, center) / anchors.Count;
+        int rings = Mathf.Clamp(Mathf.RoundToInt(size / Mathf.Max(0.05f, ringSpacing)), 4, 14);
+        int rows = rings * StepsPerRing;
+        int count = anchors.Count;
+        int columns = count * ColumnsPerSlice;
+
+        var point = new List<Vector3> { center };
+        var pinned = new List<bool> { false };
+        var links = new List<HashSet<int>> { new HashSet<int>() };
+        var ids = new Dictionary<(int column, int row), int>();
+        threads.Clear();
+        var drawn = new HashSet<(int, int)>();
+
+        int Node(int slice, int c, int row)
         {
-            float depth = 1f / Mathf.Max(nearness[i], 0.001f);
-            depths[i] = Mathf.Max(0.05f, depth - Lift / rays[i].magnitude);
-            Longest = Mathf.Max(Longest, depths[i] * rays[i].magnitude);
+            if (row == 0) return 0;
+            int column = (slice * ColumnsPerSlice + c) % columns;
+            if (ids.TryGetValue((column, row), out int id)) return id;
+
+            Vector3 rim = Vector3.Lerp(anchors[slice], anchors[(slice + 1) % count], c / (float)ColumnsPerSlice);
+            id = point.Count;
+            ids[(column, row)] = id;
+            point.Add(Vector3.Lerp(center, rim, row / (float)rows));
+            pinned.Add(row == rows && column % ColumnsPerSlice == 0); // an anchor
+            links.Add(new HashSet<int>());
+            return id;
         }
 
-        BuildMesh(mesh, sides, columnsPerSide, rows, Node);
-        return true;
+        void Join(int a, int b, bool visible)
+        {
+            links[a].Add(b);
+            links[b].Add(a);
+            if (visible && drawn.Add((Mathf.Min(a, b), Mathf.Max(a, b)))) threads.Add(new Vector2Int(a, b));
+        }
+
+        for (int s = 0; s < count; s++)
+        {
+            if (Attached && !Spans(order, s)) continue;
+
+            for (int c = 0; c <= ColumnsPerSlice; c++)
+                for (int k = 1; k <= rows; k++)
+                    Join(Node(s, c, k - 1), Node(s, c, k), c == 0 || c == ColumnsPerSlice); // spokes
+
+            for (int c = 0; c < ColumnsPerSlice; c++)
+                for (int k = 1; k <= rows; k++)
+                    Join(Node(s, c, k), Node(s, c + 1, k), k % StepsPerRing == 0); // rings
+        }
+
+        // ---- 3. Wrap around whatever is in the way
+        var rays = new Vector3[point.Count];
+        var limit = new float[point.Count];
+        for (int i = 0; i < point.Count; i++)
+        {
+            Vector3 offset = point[i] - hand;
+            float straight = offset.magnitude;
+            rays[i] = offset / straight;
+            limit[i] = float.MaxValue;
+
+            if (!Attached || pinned[i] || !probe(hand, rays[i], straight + cling, out RaycastHit hit)) continue;
+
+            // Something is in front of this thread, or just behind it: lie on that surface.
+            limit[i] = Mathf.Max(0.05f, hit.distance - Lift);
+            point[i] = hand + rays[i] * limit[i];
+            pinned[i] = true;
+        }
+
+        // Everything not touching something pulls tight between the points that are.
+        for (int pass = 0; Attached && pass < 250; pass++)
+        {
+            for (int i = 0; i < point.Count; i++)
+            {
+                if (pinned[i] || links[i].Count == 0) continue;
+
+                Vector3 average = Vector3.zero;
+                foreach (int n in links[i]) average += point[n];
+                average /= links[i].Count;
+
+                point[i] = Vector3.LerpUnclamped(point[i], average, 1.5f);
+            }
+        }
+
+        nodes = point.ToArray();
+        forward = (center - hand).normalized;
+        Longest = Vector3.Distance(hand, center);
+        growDistance = Mathf.Max(0.1f, Mathf.Min(grow, Longest * 0.8f));
+
+        BuildMesh(mesh, color);
     }
 
-    /// <summary>Shows the web as it is after the points have flown this far.</summary>
-    public void Fly(Mesh mesh, float travelled)
+    /// <summary>Shows the web as it is after flying this far.</summary>
+    public void Show(Mesh mesh, float travelled)
     {
-        for (int v = 0; v < vertices.Length; v++)
+        float open = Mathf.Min(travelled / growDistance, 1f);
+        float along = Mathf.Clamp01(travelled / Longest);
+
+        Vector3 Now(int i)
         {
-            int node = vertexNode[v];
-            float depth = Mathf.Min(depths[node], travelled / rays[node].magnitude);
-            vertices[v] = origin + rays[node] * depth;
+            Vector3 offset = nodes[i] - hand;
+            Vector3 ahead = forward * Vector3.Dot(offset, forward);
+            return hand + ahead * along + (offset - ahead) * open;
+        }
+
+        int v = 0;
+        foreach (Vector2Int thread in threads)
+        {
+            Vector3 a = Now(thread.x), b = Now(thread.y);
+            Vector3 direction = (b - a).normalized;
+            Vector3 u = Vector3.Cross(direction, Mathf.Abs(direction.y) < 0.9f ? Vector3.up : Vector3.right).normalized;
+            Vector3 w = Vector3.Cross(direction, u);
+
+            for (int s = 0; s < Sides; s++)
+            {
+                float angle = s * Mathf.PI * 2f / Sides;
+                Vector3 out_ = (u * Mathf.Cos(angle) + w * Mathf.Sin(angle)) * thickness;
+                vertices[v++] = a + out_;
+                vertices[v++] = b + out_;
+            }
         }
         mesh.vertices = vertices;
         mesh.RecalculateBounds();
     }
 
-    /// <summary>Weights that pull a point toward its neighbours without dragging it sideways.</summary>
-    private static float[] Balance(Vector2[] flat, int node, int[] around)
+    private static float Gap(List<float> order, int i)
     {
-        Vector2 mean = Vector2.zero;
-        foreach (int n in around) mean += (flat[n] - flat[node]) / around.Length;
-
-        float xx = 0f, xy = 0f, yy = 0f;
-        foreach (int n in around)
-        {
-            Vector2 d = flat[n] - flat[node] - mean;
-            xx += d.x * d.x;
-            xy += d.x * d.y;
-            yy += d.y * d.y;
-        }
-
-        var result = new float[around.Length];
-        float det = xx * yy - xy * xy;
-
-        // Points in a straight line (the outer thread) only need a plain average.
-        bool flatLine = det <= 1e-6f * (xx + yy) * (xx + yy);
-        Vector2 solve = flatLine ? Vector2.zero
-            : new Vector2(yy * mean.x - xy * mean.y, xx * mean.y - xy * mean.x) / det;
-
-        float total = 0f;
-        for (int i = 0; i < around.Length; i++)
-        {
-            result[i] = Mathf.Max(0f, 1f / around.Length - Vector2.Dot(solve, flat[around[i]] - flat[node] - mean));
-            total += result[i];
-        }
-        for (int i = 0; i < around.Length; i++) result[i] /= total;
-        return result;
+        return Mathf.Repeat(order[(i + 1) % order.Count] - order[i], Mathf.PI * 2f) * Mathf.Rad2Deg;
     }
 
-    private void BuildMesh(Mesh mesh, int sides, int columnsPerSide, int rows, Func<int, int, int> Node)
+    private static bool Spans(List<float> order, int i) => Gap(order, i) < MaxGap;
+
+    private static int Slices(List<float> order)
     {
-        var nodes = new List<int>();
-        var shaderWeights = new List<Vector2>();
-        var spokes = new List<Vector2>();
-        var frame = new List<Vector2>();
-        var triangles = new List<int>();
-        AverageRadius = 0f;
+        int total = 0;
+        for (int i = 0; i < order.Count; i++)
+            if (Spans(order, i)) total++;
+        return total;
+    }
 
-        Vector3 At(int node) => rays[node] * depths[node];
+    private void BuildMesh(Mesh mesh, Color color)
+    {
+        vertices = new Vector3[threads.Count * Sides * 2];
+        for (int i = 0; i < vertices.Length; i++) vertices[i] = hand;
 
-        for (int s = 0; s < sides; s++)
+        var colors = new Color[vertices.Length];
+        for (int i = 0; i < colors.Length; i++) colors[i] = color;
+
+        var triangles = new int[threads.Count * Sides * 6];
+        int t = 0;
+        for (int thread = 0; thread < threads.Count; thread++)
         {
-            // Real size of this slice, so the threads keep the same thickness on it.
-            float rim = 0f, radiusA = 0f, radiusB = 0f;
-            for (int c = 0; c < columnsPerSide; c++)
-                rim += Vector3.Distance(At(Node(rows, s * columnsPerSide + c)), At(Node(rows, s * columnsPerSide + c + 1)));
-            for (int k = 0; k < rows; k++)
+            int first = thread * Sides * 2;
+            for (int s = 0; s < Sides; s++)
             {
-                radiusA += Vector3.Distance(At(Node(k, s * columnsPerSide)), At(Node(k + 1, s * columnsPerSide)));
-                radiusB += Vector3.Distance(At(Node(k, (s + 1) * columnsPerSide)), At(Node(k + 1, (s + 1) * columnsPerSide)));
-            }
-            float radius = (radiusA + radiusB) * 0.5f;
-            AverageRadius += radius / sides;
-
-            int first = nodes.Count;
-            for (int k = 0; k <= rows; k++)
-            {
-                float t = k / (float)rows;
-                for (int c = 0; c <= columnsPerSide; c++)
-                {
-                    float across = c / (float)columnsPerSide;
-                    nodes.Add(Node(k, s * columnsPerSide + c));
-                    shaderWeights.Add(new Vector2(t * (1f - across), t * across));
-                    spokes.Add(new Vector2(rim, rim));
-                    frame.Add(new Vector2(radius, s));
-                }
-            }
-
-            int width = columnsPerSide + 1;
-            for (int k = 0; k < rows; k++)
-            {
-                for (int c = 0; c < columnsPerSide; c++)
-                {
-                    int a = first + k * width + c;
-                    int b = a + width;
-                    triangles.AddRange(new[] { a, b, b + 1, a, b + 1, a + 1 });
-                }
+                int a = first + s * 2, b = first + (s + 1) % Sides * 2;
+                triangles[t++] = a; triangles[t++] = a + 1; triangles[t++] = b + 1;
+                triangles[t++] = a; triangles[t++] = b + 1; triangles[t++] = b;
             }
         }
 
-        vertexNode = nodes.ToArray();
-        vertices = new Vector3[vertexNode.Length];
-        for (int v = 0; v < vertices.Length; v++) vertices[v] = origin;
-
         mesh.Clear();
+        mesh.indexFormat = IndexFormat.UInt32;
         mesh.vertices = vertices;
-        mesh.SetUVs(0, shaderWeights);
-        mesh.SetUVs(1, spokes);
-        mesh.SetUVs(2, frame);
-        mesh.SetTriangles(triangles, 0);
+        mesh.colors = colors;
+        mesh.triangles = triangles;
     }
 }
