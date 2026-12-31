@@ -3,8 +3,8 @@ using UnityEngine;
 
 /// <summary>
 /// Edo's Webbed Shooter. Right click (left trigger) fires every anchor at once, spread around the crosshair.
-/// The anchors are invisible projectiles: you only see the web they stretch between them as they fly.
-/// Each one sticks where it hits. Ones that hit nothing drop off at full range.
+/// The anchors are invisible projectiles that open the web as they fly. It wraps over whatever is in the way
+/// and stays tight across gaps (see SpiderWebDrape). Anchors with nothing to stick to are left out.
 /// </summary>
 [DefaultExecutionOrder(-10)]
 public class WebbedShooterAbility : CharacterAbility
@@ -23,6 +23,14 @@ public class WebbedShooterAbility : CharacterAbility
     [Tooltip("Where the anchors leave the body (x = right, y = up, z = forward).")]
     [SerializeField] private Vector3 handOffset = new Vector3(0.25f, 1.35f, 0.3f);
 
+    [Header("Wrapping")]
+    [Tooltip("Grid detail between two anchors. Higher follows edges more closely.")]
+    [SerializeField, Range(2, 12)] private int columnsPerSide = 7;
+    [Tooltip("Grid detail from the center to the edge.")]
+    [SerializeField, Range(4, 32)] private int rows = 18;
+    [Tooltip("How fully the web is pulled tight. Higher is tighter but costs more when you shoot.")]
+    [SerializeField, Range(50, 1000)] private int tightening = 400;
+
     [Header("Web")]
     [Tooltip("The oldest web disappears after this many.")]
     [SerializeField] private int maxWebs = 5;
@@ -31,25 +39,17 @@ public class WebbedShooterAbility : CharacterAbility
     [SerializeField] private float threadWidth = 0.02f;
     [SerializeField] private Color silkColor = new Color(0.93f, 0.95f, 1f, 0.9f);
 
-    private struct Anchor
-    {
-        public Vector3 target;
-        public float length; // meters from the hand to the target
-        public bool sticks;
-    }
-
     private class Web
     {
         public GameObject root;
         public Mesh mesh;
         public MeshRenderer renderer;
-        public Vector3 origin;
         public float travelled;
-        public readonly List<Anchor> anchors = new List<Anchor>();
+        public readonly SpiderWebDrape drape = new SpiderWebDrape();
     }
 
     private readonly List<Web> webs = new List<Web>();
-    private readonly List<Vector3> points = new List<Vector3>();
+    private readonly List<Vector2> corners = new List<Vector2>();
     private readonly RaycastHit[] hits = new RaycastHit[32];
     private Web flying;
     private float cooldownTimer;
@@ -124,68 +124,45 @@ public class WebbedShooterAbility : CharacterAbility
         Vector3 aimPoint = Nearest(ray, reach, out RaycastHit aimed) ? aimed.point : ray.GetPoint(reach);
         Quaternion toAim = Quaternion.LookRotation(aimPoint - hand);
 
-        Web web = CreateWeb();
-        web.origin = hand;
-
+        corners.Clear();
         for (int i = 0; i < anchorCount; i++)
         {
-            float around = (i + Random.Range(-irregularity, irregularity)) * 360f / anchorCount;
+            float around = (i + Random.Range(-irregularity, irregularity)) * Mathf.PI * 2f / anchorCount;
             float outward = spreadAngle * (1f + Random.Range(-irregularity, irregularity));
-            Vector3 direction = toAim * Quaternion.Euler(0f, 0f, around) * Quaternion.Euler(outward, 0f, 0f) * Vector3.forward;
-
-            var anchor = new Anchor();
-            anchor.sticks = Nearest(new Ray(hand, direction), range, out RaycastHit hit);
-            anchor.target = anchor.sticks ? hit.point + hit.normal * 0.02f : hand + direction * range;
-            anchor.length = Vector3.Distance(hand, anchor.target);
-            web.anchors.Add(anchor);
+            float size = Mathf.Tan(Mathf.Min(outward, 60f) * Mathf.Deg2Rad);
+            corners.Add(new Vector2(Mathf.Cos(around), Mathf.Sin(around)) * size);
         }
+
+        Web web = CreateWeb();
+        if (!web.drape.Build(web.mesh, hand, toAim, corners, columnsPerSide, rows, tightening, Probe))
+        {
+            webs.Remove(web); // fewer than 3 anchors had something to stick to
+            Remove(web);
+            return;
+        }
+
+        web.renderer.enabled = true;
+        block.SetColor("_Color", silkColor);
+        block.SetFloat("_Width", threadWidth);
+        block.SetFloat("_Rings", Mathf.Max(2, Mathf.RoundToInt(web.drape.AverageRadius / Mathf.Max(0.05f, ringSpacing))));
+        web.renderer.SetPropertyBlock(block);
 
         flying = web;
         cooldownTimer = cooldown;
     }
 
-    /// <summary>Moves the invisible projectiles forward and rebuilds the web between them.</summary>
+    private float Probe(Vector3 origin, Vector3 direction)
+    {
+        return Nearest(new Ray(origin, direction), range, out RaycastHit hit) ? hit.distance : -1f;
+    }
+
+    /// <summary>Moves the invisible projectiles forward.</summary>
     private void Advance(float step)
     {
-        Web web = flying;
-        web.travelled += Mathf.Min(step, range);
+        flying.travelled = Mathf.Min(flying.travelled + Mathf.Min(step, 1000f), flying.drape.Longest);
+        flying.drape.Fly(flying.mesh, flying.travelled);
 
-        bool moving = false;
-        points.Clear();
-
-        for (int i = web.anchors.Count - 1; i >= 0; i--)
-        {
-            Anchor anchor = web.anchors[i];
-            bool arrived = web.travelled >= anchor.length;
-
-            if (arrived && !anchor.sticks) // hit nothing: this end drops off
-            {
-                web.anchors.RemoveAt(i);
-                continue;
-            }
-
-            moving |= !arrived;
-            float progress = arrived ? 1f : web.travelled / anchor.length;
-            points.Add(Vector3.Lerp(web.origin, anchor.target, progress));
-        }
-
-        web.renderer.enabled = SpiderWebMesh.Build(web.mesh, points, 8, out float radius);
-        if (web.renderer.enabled)
-        {
-            block.SetColor("_Color", silkColor);
-            block.SetFloat("_Width", threadWidth);
-            block.SetFloat("_Rings", Mathf.Max(2, Mathf.RoundToInt(radius / Mathf.Max(0.05f, ringSpacing))));
-            web.renderer.SetPropertyBlock(block);
-        }
-
-        if (moving) return;
-
-        flying = null;
-        if (!web.renderer.enabled) // fewer than 3 anchors stuck: no web
-        {
-            webs.Remove(web);
-            Remove(web);
-        }
+        if (flying.travelled >= flying.drape.Longest) flying = null;
     }
 
     private bool Nearest(Ray ray, float distance, out RaycastHit nearest)
