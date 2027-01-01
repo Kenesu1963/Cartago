@@ -10,12 +10,18 @@ public class SpiderSilk
 {
     public delegate bool Probe(Vector3 origin, Vector3 direction, float distance, out RaycastHit hit);
 
-    private const int PerSlice = 6, Rows = 16, Iterations = 12, Steps = 240, Sides = 3;
-    private const float Step = 1f / 120f, Gravity = 4f, Damping = 0.9f, Skin = 0.03f, Tightness = 0.98f;
+    private const int PerSlice = 5, Rows = 10, Iterations = 12, MaxSteps = 90, Sides = 3;
+    private const float Step = 1f / 60f, Gravity = 1.5f, Damping = 0.85f, Skin = 0.03f;
+    private const float SpokeTightness = 0.99f;
+    private const float RingSag = 0.07f, FrameSag = 0.11f; // how far threads bow inward between spokes
+    private const float MarkSize = 0.13f;                 // length of the splat where an anchor hooks (m)
+    private const int MarkLines = 3;
+    private const float MissDistance = 30f;               // a web that hits nothing is gone after this (m)
 
     private Vector3 hand;
     private Vector3[] pos, prev, before, end;
-    private Vector3[] hooks, tips;          // where each anchor ends up, and where it is now
+    private bool[] follower;                // ring points between two spokes
+    private Vector3[] hooks, tips, normals; // where each anchor ends up, where it is now, and the surface it hits
     private int[] slices;                   // each point sits between two anchors...
     private float[] across, outward;        // ...this far round from the first, and this far out from the center
     private bool[] pinned;
@@ -24,6 +30,7 @@ public class SpiderSilk
     private readonly List<Vector2Int> threads = new List<Vector2Int>(); // the links you can see
     private Vector3[] vertices;
     private float thickness, speed, travelled, longest, clock;
+    private int columns;
     private int steps;
 
     public bool Attached { get; private set; }
@@ -38,31 +45,26 @@ public class SpiderSilk
 
         var anchors = new List<Vector3>();
         var angles = new List<float>();
-        Quaternion view = Quaternion.LookRotation(aim.direction);
-        bool hasTarget = FindTarget(aim, range, radius, view, probe, out Vector3 target, out Vector3 normal);
+        var surfaces = new List<Vector3>();
+        Attached = FindHooks(from, aim, range, radius, maxReach, anchorCount, probe,
+                             anchors, surfaces, angles, out Vector3 target);
 
-        for (int i = 0; hasTarget && i < anchorCount; i++)
-        {
-            float angle = i * Mathf.PI * 2f / anchorCount;
-            Vector3 side = view * new Vector3(Mathf.Cos(angle), Mathf.Sin(angle), 0f);
-            if (!FindAnchor(hand, target, normal, side, radius, maxReach, range, probe, out Vector3 point)) continue;
-            anchors.Add(point);
-            angles.Add(angle);
-        }
-
-        Attached = anchors.Count >= 3;
         if (!Attached) // nothing to hold: a round web that flies and vanishes
         {
             anchors.Clear();
             angles.Clear();
+            surfaces.Clear();
+            Quaternion view = Quaternion.LookRotation(aim.direction);
             for (int i = 0; i < anchorCount; i++)
             {
                 float angle = i * Mathf.PI * 2f / anchorCount;
                 anchors.Add(target + view * new Vector3(Mathf.Cos(angle), Mathf.Sin(angle), 0f) * radius);
+                surfaces.Add(-aim.direction);
                 angles.Add(angle);
             }
         }
 
+        normals = surfaces.ToArray();
         Weave(anchors, angles);
 
         hooks = anchors.ToArray();
@@ -74,17 +76,56 @@ public class SpiderSilk
         BuildMesh(mesh, color);
     }
 
+    /// <summary>
+    /// Works out where the anchors would hook for this aim, without shooting.
+    /// Returns false if there is not enough to hold a web.
+    /// </summary>
+    public static bool FindHooks(Vector3 from, Ray aim, float range, float radius, float maxReach, int anchorCount,
+                                 Probe probe, List<Vector3> points, List<Vector3> surfaces, List<float> angles,
+                                 out Vector3 target)
+    {
+        points.Clear();
+        surfaces.Clear();
+        angles.Clear();
+
+        Quaternion view = Quaternion.LookRotation(aim.direction);
+        if (!FindTarget(aim, range, radius, view, probe, out target, out Vector3 normal)) return false;
+
+        for (int i = 0; i < anchorCount; i++)
+        {
+            float angle = i * Mathf.PI * 2f / anchorCount;
+            Vector3 side = view * new Vector3(Mathf.Cos(angle), Mathf.Sin(angle), 0f);
+            if (!FindAnchor(from, target, normal, side, radius, maxReach, range, probe,
+                            out Vector3 point, out Vector3 surface)) continue;
+            points.Add(point);
+            surfaces.Add(surface);
+            angles.Add(angle);
+        }
+        return points.Count >= 3;
+    }
+
     /// <summary>Flies, then settles. Call every frame until Done.</summary>
     public void Simulate(Mesh mesh, float dt, Probe probe)
     {
-        clock += Mathf.Min(dt, Step * 4f); // a slow frame slows the web down instead of exploding it
+        clock += Mathf.Min(dt, Step * 2f); // a slow frame slows the web down instead of exploding it
         while (clock >= Step && !Done)
         {
             clock -= Step;
             if (travelled < longest) Fly(probe);
             else Settle(probe);
         }
-        Draw(mesh, i => pos[i]);
+        Draw(mesh);
+    }
+
+    /// <summary>Settles the rest of the way at once (used when the ability is put away mid-shot).</summary>
+    public void Finish(Mesh mesh, Probe probe)
+    {
+        while (!Done)
+        {
+            if (travelled < longest) Fly(probe);
+            else Settle(probe);
+        }
+        Draw(mesh);
     }
 
     /// <summary>Every anchor flies its own way and stops when it arrives. The silk is towed between them.</summary>
@@ -107,14 +148,16 @@ public class SpiderSilk
             pos[i] = Vector3.Lerp(center, rim, outward[i]);
             prev[i] = pos[i];
         }
-        Collide(probe); // silk catches on whatever it is dragged into
+        CollidePoints(probe); // silk catches on whatever it is dragged into
 
-        if (travelled >= longest && !Attached) Done = true;
+        if (!Attached && travelled >= Mathf.Min(longest, MissDistance)) Done = true;
     }
 
     private void Settle(Probe probe)
     {
         steps++;
+
+        float moved = 0f;
 
         for (int i = 0; i < pos.Length; i++)
         {
@@ -142,12 +185,43 @@ public class SpiderSilk
             }
         }
 
-        Collide(probe);
-        Done = steps >= Steps;
+        Follow(0.25f);
+        CollidePoints(probe);
+        CollideThreads(probe);
+
+        for (int i = 0; i < pos.Length; i++) moved = Mathf.Max(moved, (pos[i] - before[i]).sqrMagnitude);
+
+        // Stop as soon as the silk is still.
+        Done = steps >= MaxSteps || (steps > 20 && moved < 0.004f * 0.004f);
+        if (Done)
+            for (int pass = 0; pass < 4; pass++) CollideThreads(probe, true); // nothing is left poking through
     }
 
-    // Silk can't pass through anything: it stops on the surface and slides along it.
-    private void Collide(Probe probe)
+    // Ring points hang between their two spokes, bowing toward the center.
+    private void Follow(float strength)
+    {
+        int n = hooks.Length;
+        for (int i = 1; i < pos.Length; i++)
+        {
+            if (!follower[i]) continue;
+
+            int row = (i - 1) / columns;
+            int slice = slices[i];
+            Vector3 a = pos[1 + row * columns + slice * PerSlice];
+            Vector3 b = pos[1 + row * columns + (slice + 1) % n * PerSlice];
+            float t = across[i];
+
+            Vector3 chord = a + (b - a) * t;
+            float sag = row == Rows - 1 ? FrameSag : RingSag;
+            Vector3 goal = chord + (pos[0] - chord).normalized * ((b - a).magnitude * sag * 4f * t * (1f - t));
+
+            pos[i] += (goal - pos[i]) * strength;
+            prev[i] = pos[i];
+        }
+    }
+
+    // A point can't pass through anything: it stops on the surface and stays there.
+    private void CollidePoints(Probe probe)
     {
         for (int i = 0; i < pos.Length; i++)
         {
@@ -161,6 +235,87 @@ public class SpiderSilk
             pos[i] += hit.normal * depth;
             prev[i] = pos[i]; // sticky
         }
+    }
+
+    // The thread between two points can't cut through anything either: it wraps around edges.
+    private void CollideThreads(Probe probe, bool bothEnds = false)
+    {
+        foreach (Vector2Int thread in threads)
+        {
+            int a = thread.x, b = thread.y;
+            Vector3 d = pos[b] - pos[a];
+            float length = d.magnitude;
+            if (length < 0.001f) continue;
+            Vector3 direction = d / length;
+
+            bool fromA = probe(pos[a], direction, length, out RaycastHit first);
+            RaycastHit second = default;
+            bool fromB = (fromA || bothEnds) && probe(pos[b], -direction, length, out second);
+
+            if (fromA && fromB)
+            {
+                Vector3 n1 = first.normal, n2 = second.normal;
+                float k = Vector3.Dot(n1, n2);
+                if (k < -0.95f) { StepAround(a, b, n1, probe); continue; } // straight through: no shared edge
+
+                Vector3 middle = (first.point + second.point) * 0.5f;
+                Vector3 push;
+                if (k > 0.95f) push = n1 * Skin; // grazing a curved surface
+                else
+                {
+                    // The edge between the two faces the thread cuts through.
+                    float r1 = Vector3.Dot(n1, first.point - middle);
+                    float r2 = Vector3.Dot(n2, second.point - middle);
+                    Vector3 edge = n1 * ((r1 - k * r2) / (1f - k * k)) + n2 * ((r2 - k * r1) / (1f - k * k));
+                    push = edge + (n1 + n2).normalized * Skin;
+                }
+
+                float t = Mathf.Clamp01(Vector3.Dot(middle - pos[a], direction) / length);
+                float wa = pinned[a] ? 0f : 1f - t, wb = pinned[b] ? 0f : t;
+                float total = wa * (1f - t) + wb * t;
+                if (total < 0.01f) continue;
+
+                push = Vector3.ClampMagnitude(push, 0.6f);
+                Move(a, push * (wa / total));
+                Move(b, push * (wb / total));
+            }
+            else if (fromA) Lift(b, first); // the far end is inside something
+            else if (fromB) Lift(a, second);
+        }
+    }
+
+    // A thread running right through something (front to back of a pillar) slips off its nearest side.
+    private void StepAround(int a, int b, Vector3 face, Probe probe)
+    {
+        Vector3 u = Vector3.Cross(face, Mathf.Abs(face.y) < 0.9f ? Vector3.up : Vector3.right).normalized;
+        Vector3 w = Vector3.Cross(face, u);
+        Vector3 d = pos[b] - pos[a];
+        float length = d.magnitude;
+
+        for (float distance = 0.1f; distance <= 0.6f; distance += 0.1f)
+            for (int side = 0; side < 4; side++)
+            {
+                Vector3 offset = (side < 2 ? u : w) * (side % 2 == 0 ? distance : -distance);
+                if (probe(pos[a] + offset, d / length, length, out _) ||
+                    probe(pos[b] + offset, -d / length, length, out _)) continue;
+
+                if (!pinned[a]) Move(a, offset);
+                if (!pinned[b]) Move(b, offset);
+                return;
+            }
+    }
+
+    private void Lift(int i, RaycastHit surface)
+    {
+        float depth = Vector3.Dot(surface.point - pos[i], surface.normal) + Skin;
+        if (!pinned[i] && depth > 0f) Move(i, surface.normal * depth);
+    }
+
+    private void Move(int i, Vector3 offset)
+    {
+        offset = Vector3.ClampMagnitude(offset, 0.6f);
+        pos[i] += offset;
+        prev[i] = pos[i];
     }
 
     private static bool FindTarget(Ray aim, float range, float radius, Quaternion view, Probe probe,
@@ -189,7 +344,7 @@ public class SpiderSilk
     }
 
     private static bool FindAnchor(Vector3 hand, Vector3 target, Vector3 normal, Vector3 side, float radius,
-                                   float maxReach, float range, Probe probe, out Vector3 point)
+                                   float maxReach, float range, Probe probe, out Vector3 point, out Vector3 surface)
     {
         float reach = Mathf.Min(maxReach, radius * 1.8f);
         bool Holds(RaycastHit h) => Vector3.Distance(h.point, target) <= reach;
@@ -207,6 +362,7 @@ public class SpiderSilk
         if (!found) found = probe(from + along * radius + normal * 1.5f, -normal, 3.5f, out hit) && Holds(hit);
 
         point = found ? hit.point + hit.normal * Skin : Vector3.zero;
+        surface = found ? hit.normal : Vector3.zero;
         return found;
     }
 
@@ -216,12 +372,12 @@ public class SpiderSilk
         Vector3 center = Vector3.zero;
         foreach (Vector3 a in anchors) center += a / n;
 
-        int columns = n * PerSlice;
+        columns = n * PerSlice;
         int count = 1 + Rows * columns;
         int Node(int row, int column) => row == 0 ? 0 : 1 + (row - 1) * columns + column % columns;
 
         pos = new Vector3[count]; prev = new Vector3[count]; before = new Vector3[count];
-        end = new Vector3[count]; pinned = new bool[count];
+        end = new Vector3[count]; pinned = new bool[count]; follower = new bool[count];
         end[0] = center;
         slices = new int[count]; across = new float[count]; outward = new float[count];
 
@@ -240,11 +396,11 @@ public class SpiderSilk
             if (m % PerSlice == 0) pinned[Node(Rows, m)] = true;
         }
 
-        void Link(int a, int b, bool visible)
+        void Link(int a, int b, float tightness)
         {
             links.Add(new Vector2Int(a, b));
-            rest.Add(Vector3.Distance(end[a], end[b]) * Tightness);
-            if (visible) threads.Add(new Vector2Int(a, b));
+            rest.Add(Vector3.Distance(end[a], end[b]) * tightness);
+            threads.Add(new Vector2Int(a, b));
         }
 
         for (int m = 0; m < columns; m++)
@@ -255,21 +411,26 @@ public class SpiderSilk
 
             for (int k = 1; k <= Rows; k++)
             {
-                if (!open || m % PerSlice == 0) Link(Node(k - 1, m), Node(k, m), m % PerSlice == 0);
-                if (!open) Link(Node(k, m), Node(k, m + 1), k % 2 == 0);
+                if (m % PerSlice == 0) Link(Node(k - 1, m), Node(k, m), SpokeTightness); // spoke
+                if (!open)
+                {
+                    Link(Node(k, m), Node(k, m + 1), 1f); // ring
+                    if (m % PerSlice != 0) follower[Node(k, m)] = true;
+                }
             }
         }
     }
 
     private void BuildMesh(Mesh mesh, Color color)
     {
-        vertices = new Vector3[threads.Count * Sides * 2];
+        int segments = threads.Count + hooks.Length * MarkLines;
+        vertices = new Vector3[segments * Sides * 2];
         var colors = new Color[vertices.Length];
-        var triangles = new int[threads.Count * Sides * 6];
+        var triangles = new int[segments * Sides * 6];
         for (int i = 0; i < vertices.Length; i++) { vertices[i] = hand; colors[i] = color; }
 
         int t = 0;
-        for (int thread = 0; thread < threads.Count; thread++)
+        for (int thread = 0; thread < segments; thread++)
         {
             int first = thread * Sides * 2;
             for (int s = 0; s < Sides; s++)
@@ -286,25 +447,46 @@ public class SpiderSilk
         mesh.triangles = triangles;
     }
 
-    private void Draw(Mesh mesh, System.Func<int, Vector3> at)
+    private void Draw(Mesh mesh)
     {
         int v = 0;
-        foreach (Vector2Int thread in threads)
-        {
-            Vector3 a = at(thread.x), b = at(thread.y);
-            Vector3 direction = (b - a).normalized;
-            Vector3 u = Vector3.Cross(direction, Mathf.Abs(direction.y) < 0.9f ? Vector3.up : Vector3.right).normalized;
-            Vector3 w = Vector3.Cross(direction, u);
 
-            for (int s = 0; s < Sides; s++)
+        // Points with no thread (the inside of a missing slice) are never drawn.
+        foreach (Vector2Int thread in threads) Segment(ref v, pos[thread.x], pos[thread.y]);
+
+        for (int i = 0; i < hooks.Length; i++)
+        {
+            // A small star on the surface, once this anchor has arrived.
+            bool landed = Attached && travelled >= Vector3.Distance(hand, hooks[i]);
+            Vector3 n = normals[i];
+            Vector3 u = Vector3.Cross(n, Mathf.Abs(n.y) < 0.9f ? Vector3.up : Vector3.right).normalized;
+            Vector3 w = Vector3.Cross(n, u);
+
+            for (int m = 0; m < MarkLines; m++)
             {
-                float angle = s * Mathf.PI * 2f / Sides;
-                Vector3 offset = (u * Mathf.Cos(angle) + w * Mathf.Sin(angle)) * thickness;
-                vertices[v++] = a + offset;
-                vertices[v++] = b + offset;
+                float angle = (m + i * 0.37f) * Mathf.PI / MarkLines;
+                Vector3 half = landed ? (u * Mathf.Cos(angle) + w * Mathf.Sin(angle)) * (MarkSize * 0.5f) : Vector3.zero;
+                Vector3 at = landed ? hooks[i] : tips[i];
+                Segment(ref v, at - half, at + half);
             }
         }
+
         mesh.vertices = vertices;
         mesh.RecalculateBounds();
+    }
+
+    private void Segment(ref int v, Vector3 a, Vector3 b)
+    {
+        Vector3 direction = (b - a).normalized;
+        Vector3 u = Vector3.Cross(direction, Mathf.Abs(direction.y) < 0.9f ? Vector3.up : Vector3.right).normalized;
+        Vector3 w = Vector3.Cross(direction, u);
+
+        for (int s = 0; s < Sides; s++)
+        {
+            float angle = s * Mathf.PI * 2f / Sides;
+            Vector3 offset = (u * Mathf.Cos(angle) + w * Mathf.Sin(angle)) * thickness;
+            vertices[v++] = a + offset;
+            vertices[v++] = b + offset;
+        }
     }
 }

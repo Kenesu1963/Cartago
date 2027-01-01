@@ -4,6 +4,7 @@ using UnityEngine;
 /// <summary>
 /// Edo's Webbed Shooter. Tap right click (left trigger) for a regular web, or hold up to 3 seconds for a wider one.
 /// Anchors stick to what is around the crosshair and the silk settles between them (see SpiderSilk).
+/// While holding, dots show where the anchors will hook.
 /// </summary>
 [DefaultExecutionOrder(-10)]
 public class WebbedShooterAbility : CharacterAbility
@@ -20,8 +21,10 @@ public class WebbedShooterAbility : CharacterAbility
     [SerializeField] private float maxAnchorReach = 7f;
     [SerializeField, Range(5f, 150f)] private float range = 100f;
     [Tooltip("How fast the web flies (m/s).")]
-    [SerializeField] private float shotSpeed = 70f;
-    [SerializeField] private float cooldown = 0.4f;
+    [SerializeField] private float shotSpeed = 30f;
+    [SerializeField] private float cooldown = 0.25f;
+    [Tooltip("A press this close to the end of the cooldown still counts (seconds).")]
+    [SerializeField] private float pressBuffer = 0.2f;
     [SerializeField] private LayerMask attachMask = ~0;
     [Tooltip("Where the anchors leave the body (x = right, y = up, z = forward).")]
     [SerializeField] private Vector3 handOffset = new Vector3(0.25f, 1.35f, 0.3f);
@@ -42,7 +45,12 @@ public class WebbedShooterAbility : CharacterAbility
 
     private readonly List<Web> webs = new List<Web>();
     private readonly RaycastHit[] hits = new RaycastHit[32];
-    private Web flying;
+    // Where the anchors would hook, shown while charging.
+    private readonly List<Vector3> previewPoints = new List<Vector3>();
+    private readonly List<Vector3> previewNormals = new List<Vector3>();
+    private readonly List<float> previewAngles = new List<float>();
+    private bool previewHolds;
+    private float bufferTimer;
     private float cooldownTimer;
     private bool charging;
     private float chargeTime;
@@ -53,7 +61,7 @@ public class WebbedShooterAbility : CharacterAbility
     private Material material;
 
     protected override string DefaultName => "Webbed Shooter";
-    public override bool IsBusy => charging || flying != null;
+    public override bool IsBusy => charging;
 
     private float Charge => Mathf.InverseLerp(0.2f, maxChargeTime, chargeTime); // under 0.2 s counts as a tap
 
@@ -84,10 +92,15 @@ public class WebbedShooterAbility : CharacterAbility
         if (player != null) player.ReleaseAimButton(this);
 
         charging = false;
+        bufferTimer = 0f;
 
-        // Switching character: the web in flight is dropped.
-        if (flying != null && flying.root != null) { webs.Remove(flying); Remove(flying); }
-        flying = null;
+        // Put away mid-shot: webs still moving settle at once, so none is left hanging in the air.
+        foreach (Web web in webs.ToArray())
+        {
+            if (web.silk.Done || web.root == null || player == null) continue; // root is gone when the scene unloads
+            web.silk.Finish(web.mesh, Probe);
+            if (!web.silk.Attached) { webs.Remove(web); Remove(web); }
+        }
     }
 
     private void OnDestroy()
@@ -102,45 +115,80 @@ public class WebbedShooterAbility : CharacterAbility
         if (player == null || input == null) return;
 
         cooldownTimer -= Time.deltaTime;
+        bufferTimer -= Time.deltaTime;
 
-        if (Time.timeScale <= 0f) charging = false; // a menu opened: don't fire
-
-        if (!charging && flying == null && cooldownTimer <= 0f && input.Aim.WasPressedThisFrame())
+        if (Time.timeScale <= 0f) // a menu opened: don't fire
         {
+            charging = false;
+            bufferTimer = 0f;
+            return;
+        }
+
+        if (input.Aim.WasPressedThisFrame()) bufferTimer = pressBuffer;
+
+        if (!charging && cooldownTimer <= 0f && bufferTimer > 0f)
+        {
+            bufferTimer = 0f;
             charging = true;
             chargeTime = 0f;
         }
-        else if (charging)
+
+        if (charging)
         {
             chargeTime = Mathf.Min(chargeTime + Time.deltaTime, maxChargeTime);
             if (!input.Aim.IsPressed())
             {
                 charging = false;
-                Shoot(Mathf.Lerp(tapRadius, chargedRadius, Charge));
+                Shoot(Radius);
             }
+            else if (Charge > 0f) Preview();
         }
 
-        if (flying != null)
+        // Every web keeps moving until it settles; you don't have to wait to shoot the next one.
+        for (int i = webs.Count - 1; i >= 0; i--)
+        {
+            Web web = webs[i];
+            if (web.silk.Done) continue;
+
+            web.silk.Simulate(web.mesh, Time.deltaTime, Probe);
+            if (web.silk.Done && !web.silk.Attached) // hit nothing
             {
-            flying.silk.Simulate(flying.mesh, Time.deltaTime, Probe);
-            if (flying.silk.Done)
-            {
-                if (!flying.silk.Attached) { webs.Remove(flying); Remove(flying); }
-                flying = null;
+                webs.RemoveAt(i);
+                Remove(web);
             }
         }
+    }
+
+    private float Radius => Mathf.Lerp(tapRadius, chargedRadius, Charge);
+    private Vector3 Hand => player.transform.TransformPoint(handOffset);
+    private Ray AimRay => aimCamera.ViewportPointToRay(new Vector3(0.5f, 0.5f, 0f));
+
+    private void Preview()
+    {
+        previewHolds = SpiderSilk.FindHooks(Hand, AimRay, range, Radius, maxAnchorReach, anchorCount, Probe,
+                                            previewPoints, previewNormals, previewAngles, out _);
     }
 
     private void OnGUI()
     {
         if (!charging || Charge <= 0f) return;
 
+        Color previous = GUI.color;
+
+        // A dot where each anchor will hook. Red: not enough to hold a web.
+        GUI.color = previewHolds ? new Color(1f, 1f, 1f, 0.75f) : new Color(1f, 0.4f, 0.4f, 0.75f);
+        foreach (Vector3 point in previewPoints)
+        {
+            Vector3 screen = aimCamera.WorldToScreenPoint(point);
+            if (screen.z <= 0f) continue;
+            GUI.DrawTexture(new Rect(screen.x - 3f, Screen.height - screen.y - 3f, 6f, 6f), Texture2D.whiteTexture);
+        }
+
         // Charge bar under the crosshair
         var bar = new Rect(Screen.width * 0.5f - 40f, Screen.height * 0.5f + 24f, 80f, 6f);
-        Color previous = GUI.color;
         GUI.color = new Color(0f, 0f, 0f, 0.5f);
         GUI.DrawTexture(bar, Texture2D.whiteTexture);
-        GUI.color = Color.white;
+        GUI.color = previewHolds ? Color.white : new Color(1f, 0.4f, 0.4f, 1f);
         bar.width *= Charge;
         GUI.DrawTexture(bar, Texture2D.whiteTexture);
         GUI.color = previous;
@@ -148,14 +196,21 @@ public class WebbedShooterAbility : CharacterAbility
 
     private void Shoot(float radius)
     {
-        Ray aim = aimCamera.ViewportPointToRay(new Vector3(0.5f, 0.5f, 0f));
-        Vector3 hand = player.transform.TransformPoint(handOffset);
-
-        flying = CreateWeb();
-        flying.silk.Launch(flying.mesh, hand, aim, range, radius, maxAnchorReach, anchorCount,
-                           shotSpeed, threadWidth, silkColor, Probe);
-        flying.renderer.enabled = true;
+        Web web = CreateWeb();
+        web.silk.Launch(web.mesh, Hand, AimRay, range, radius, maxAnchorReach, anchorCount,
+                        shotSpeed, threadWidth, silkColor, Probe);
+        web.renderer.enabled = true;
         cooldownTimer = cooldown;
+        if (web.silk.Attached) Trim(); // a miss never costs you an older web
+    }
+
+    private void Trim()
+    {
+        while (webs.Count > Mathf.Max(1, maxWebs))
+        {
+            Remove(webs[0]);
+            webs.RemoveAt(0);
+        }
     }
 
     private bool Probe(Vector3 origin, Vector3 direction, float distance, out RaycastHit hit)
@@ -189,11 +244,6 @@ public class WebbedShooterAbility : CharacterAbility
         web.renderer.enabled = false;
 
         webs.Add(web);
-        while (webs.Count > Mathf.Max(1, maxWebs))
-        {
-            Remove(webs[0]);
-            webs.RemoveAt(0);
-        }
         return web;
     }
 
