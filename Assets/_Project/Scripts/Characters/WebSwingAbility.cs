@@ -16,8 +16,12 @@ using UnityEngine;
 ///     when it goes taut instead of stopping you, so swings stay fluid and chain together.
 ///   While swinging: gravity swings you like a pendulum, the rope never lets you get further than its
 ///   length, the rope slowly reels in, and WASD steers a little.
+///   MOUSE WHEEL: scroll down to reel in (shorter), scroll up to let out (longer). Once you use the wheel,
+///   the slow automatic reel stops for the rest of that swing, so the length you chose stays.
 ///   Space also lets go (and jumps if you still have a jump). On release you get a speed boost and a
 ///   small upward kick.
+///
+/// ANCHOR LEVEL WITH YOU (aiming straight ahead) also swings.
 ///
 /// ANCHOR BELOW YOU: QUICK PULL
 ///   A quick pull toward the anchor, then the web lets go. You are not left attached.
@@ -49,8 +53,8 @@ public class WebSwingAbility : CharacterAbility, IMovementOverride
     [SerializeField] private LayerMask attachMask = ~0;
     [Tooltip("Seconds before you can shoot again after letting go or missing.")]
     [SerializeField] private float cooldown = 0.15f;
-    [Tooltip("The anchor must be at least this far (meters) above your hips to start a swing. Lower than that is a quick pull only.")]
-    [SerializeField] private float swingHeightThreshold = 1.5f;
+    [Tooltip("The anchor must be at least this far (meters) above your hips to start a swing. Lower than that is a quick pull only. Aiming level hits about 0.6.")]
+    [SerializeField] private float swingMinHeight = 0.25f;
 
     [Header("Target marker (the parentheses next to the crosshair)")]
     [SerializeField] private bool showMarker = true;
@@ -88,6 +92,12 @@ public class WebSwingAbility : CharacterAbility, IMovementOverride
     [SerializeField, Range(0f, 1f)] private float ropeMomentumKeep = 0.85f;
     [Tooltip("Height of the point on your body the rope pulls on (meters above the feet).")]
     [SerializeField] private float ropeHeight = 1f;
+
+    [Header("Mouse wheel reel")]
+    [Tooltip("How much one wheel notch changes the rope length (meters). The longest rope is Web Range.")]
+    [SerializeField] private float scrollStep = 2f;
+    [Tooltip("How fast the rope moves to the new length (m/s).")]
+    [SerializeField] private float scrollReelSpeed = 14f;
 
     [Header("Release")]
     [Tooltip("Speed multiplier when you let go of a swing. 1 = none.")]
@@ -128,6 +138,9 @@ public class WebSwingAbility : CharacterAbility, IMovementOverride
     private Vector3 anchor;
     private float ropeLength;
     private float cooldownTimer;
+    private float pendingReel;        // wheel movement not applied yet (m, negative = shorten)
+    private float reelPullSpeed;      // inward speed added by the reel last frame
+    private bool manualReel;          // the wheel was used on this web: no more automatic reel
 
     // Crosshair target preview
     private bool hasTarget;
@@ -228,6 +241,14 @@ public class WebSwingAbility : CharacterAbility, IMovementOverride
         {
             hasTarget = false;
 
+            float scroll = input.Scroll;
+            if (!pulling && scroll != 0f)
+            {
+                manualReel = true;
+                if (pendingReel * scroll < 0f) pendingReel = 0f; // changed direction: respond at once
+                pendingReel = Mathf.Clamp(pendingReel + scroll * scrollStep, -3f * scrollStep, 3f * scrollStep);
+            }
+
             if (!input.Aim.IsPressed() || input.Jump.WasPressedThisFrame())
             {
                 // Let go of the button (or press Space). Letting go during the quick pull gives no launch boost.
@@ -249,10 +270,11 @@ public class WebSwingAbility : CharacterAbility, IMovementOverride
         {
             anchor = point;
             attached = true;
+            ResetReel();
             ropeLength = Mathf.Max(minRopeLength, Vector3.Distance(origin, anchor));
 
             // Above you: swing. Below you (or level): quick pull only.
-            swingMode = anchor.y - origin.y >= swingHeightThreshold;
+            swingMode = anchor.y - origin.y >= swingMinHeight;
 
             if (swingMode)
             {
@@ -297,7 +319,7 @@ public class WebSwingAbility : CharacterAbility, IMovementOverride
         if (TryFindAnchor(ray, origin, out Vector3 point))
         {
             hasTarget = true;
-            targetIsSwing = point.y - origin.y >= swingHeightThreshold;
+            targetIsSwing = point.y - origin.y >= swingMinHeight;
         }
     }
 
@@ -404,8 +426,11 @@ public class WebSwingAbility : CharacterAbility, IMovementOverride
         // Steering with WASD.
         velocity += wishDirection * (steerAcceleration * dt);
 
-        // Reel in: a shorter rope means a tighter swing.
-        ropeLength = Mathf.MoveTowards(ropeLength, minRopeLength, reelSpeed * dt);
+        // Reel in: a shorter rope means a tighter swing. The mouse wheel takes over once used.
+        if (!manualReel)
+            ropeLength = Mathf.MoveTowards(ropeLength, minRopeLength, reelSpeed * dt);
+
+        float reelInSpeed = ApplyScrollReel(distance, dt);
 
         // The rope: you cannot move away from the anchor beyond its length.
         if (distance > ropeLength)
@@ -426,8 +451,18 @@ public class WebSwingAbility : CharacterAbility, IMovementOverride
                 }
             }
 
-            velocity += ropeDir * Mathf.Min((distance - ropeLength) * ropeStiffness, 20f); // pull back inside
+            if (reelInSpeed <= 0f) // while reeling, the reel below does the pulling
+                velocity += ropeDir * Mathf.Min((distance - ropeLength) * ropeStiffness, 20f); // pull back inside
         }
+
+        // Reeling in pulls you toward the anchor at the reel speed. When it stops, that extra speed
+        // is taken away again, so a notch shortens the web without flinging you at the anchor.
+        float inward = Vector3.Dot(velocity, ropeDir);
+        if (reelInSpeed > 0f)
+            velocity += ropeDir * Mathf.Max(0f, reelInSpeed - inward);
+        else if (reelPullSpeed > 0f)
+            velocity -= ropeDir * Mathf.Clamp(inward, 0f, reelPullSpeed);
+        reelPullSpeed = reelInSpeed;
 
         // A touch of air resistance, and a soft speed limit: faster than the limit eases back instead of snapping.
         velocity *= 1f - Mathf.Min(swingDrag * dt, 1f);
@@ -437,6 +472,35 @@ public class WebSwingAbility : CharacterAbility, IMovementOverride
             velocity *= Mathf.Lerp(1f, maxSwingSpeed / speed, 1f - Mathf.Exp(-4f * dt));
 
         return velocity;
+    }
+
+    /// <summary>Moves the rope length by the pending wheel input. Returns how fast you should be pulled in.</summary>
+    private float ApplyScrollReel(float distance, float dt)
+    {
+        if (pendingReel == 0f || dt <= 0f) return 0f;
+
+        // Reeling in a slack web: take up the slack first, so the wheel always does something.
+        if (pendingReel < 0f)
+            ropeLength = Mathf.Max(minRopeLength, Mathf.Min(ropeLength, distance));
+
+        float change = Mathf.MoveTowards(0f, pendingReel, scrollReelSpeed * dt);
+        pendingReel -= change;
+
+        float before = ropeLength;
+        ropeLength = Mathf.Clamp(ropeLength + change, minRopeLength, Mathf.Max(minRopeLength, webRange));
+
+        // If something blocks you, do not let the rope wind far past where you are.
+        if (change < 0f)
+            ropeLength = Mathf.Max(ropeLength, Mathf.Min(before, distance - 1f));
+
+        return Mathf.Max(0f, before - ropeLength) / dt;
+    }
+
+    private void ResetReel()
+    {
+        pendingReel = 0f;
+        reelPullSpeed = 0f;
+        manualReel = false;
     }
 
     private void Release(bool launch)

@@ -19,7 +19,7 @@ public interface IMovementOverride
 /// weight-based gravity, and Marvel Rivals style facing (the body turns to face where the camera looks).
 ///
 /// RUN      Press Shift (L3 on gamepad) to switch running on or off. Same for every character.
-/// WALL     Characters with Can Wall Crawl (Edo) stick to walls. See PlayerController.WallCrawl.cs.
+/// WALL     Characters with Can Wall Crawl (Edo) stick to walls and ceilings. See PlayerController.WallCrawl.cs.
 /// CROUCH   Hold Ctrl (B on gamepad). Shrinks the collider and the hitbox, slower movement.
 ///          You only stand up when there is room above your head.
 /// SLIDE    Press Ctrl while running (moving fast on the ground). A burst of speed that fades out.
@@ -140,6 +140,7 @@ public partial class PlayerController : MonoBehaviour
     private Vector3 slideDirection = Vector3.forward;
     private float crouchBlend;
     private float slideBlend;
+    private float ceilingBlend;
 
     // Ability hooks
     private IMovementOverride movementOverride;
@@ -173,6 +174,9 @@ public partial class PlayerController : MonoBehaviour
 
     /// <summary>0..1, smoothed. 1 while sliding.</summary>
     public float SlideBlend => slideBlend;
+
+    /// <summary>0..1, smoothed. 1 while crawling on a ceiling.</summary>
+    public float CeilingBlend => ceilingBlend;
 
     // ----------------------------------------------------------- Ability hooks
 
@@ -268,8 +272,8 @@ public partial class PlayerController : MonoBehaviour
 
         jumpBufferTimer = input.Jump.WasPressedThisFrame() ? jumpBufferTime : Mathf.Max(0f, jumpBufferTimer - dt);
 
-        // ---- Wall crawl: while on a wall it replaces all other movement
-        if (UpdateWallCrawl(data, moveInput, jumpHeight, currentGravity, dt))
+        // ---- Wall crawl: while on a wall or ceiling it replaces all other movement
+        if (UpdateWallCrawl(data, moveInput, cameraYaw, jumpHeight, currentGravity, dt))
         {
             UpdateControllerShape(dt);
             RotateBody(cameraYaw, wishDirection, dt);
@@ -494,6 +498,7 @@ public partial class PlayerController : MonoBehaviour
         float k = 1f - Mathf.Exp(-stanceBlendSpeed * dt);
         crouchBlend = Mathf.Lerp(crouchBlend, (isCrouching || isSliding) ? 1f : 0f, k);
         slideBlend = Mathf.Lerp(slideBlend, isSliding ? 1f : 0f, k);
+        ceilingBlend = Mathf.Lerp(ceilingBlend, isOnCeiling ? 1f : 0f, k);
     }
 
     // ---------------------------------------------------------------- Rotation
@@ -502,7 +507,9 @@ public partial class PlayerController : MonoBehaviour
     {
         Quaternion targetRotation;
 
-        if (isOnWall)
+        if (isOnCeiling)
+            targetRotation = Quaternion.LookRotation(ceilingFacing, Vector3.up); // head leads (see CharacterPoseVisual)
+        else if (isOnWall)
             targetRotation = Quaternion.LookRotation(new Vector3(-wallNormal.x, 0f, -wallNormal.z), Vector3.up); // face the wall
         else if (isSliding)
             targetRotation = Quaternion.LookRotation(slideDirection, Vector3.up); // slide feet-first, facing the way you travel

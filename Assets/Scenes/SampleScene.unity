@@ -804,7 +804,7 @@ MonoBehaviour:
     serializedVersion: 2
     m_Bits: 4294967295
   cooldown: 0.15
-  swingHeightThreshold: 1.5
+  swingMinHeight: 0.25
   showMarker: 1
   markerColor: {r: 0.95, g: 0.95, b: 1, a: 0.95}
   pullOnlyMarkerColor: {r: 1, g: 0.78, b: 0.25, a: 0.95}
@@ -821,6 +821,8 @@ MonoBehaviour:
   ropeStiffness: 6
   ropeMomentumKeep: 0.85
   ropeHeight: 1
+  scrollStep: 2
+  scrollReelSpeed: 14
   releaseSpeedBoost: 1.15
   releaseUpwardBoost: 4
   minReleaseSpeed: 3
@@ -1571,7 +1573,7 @@ Transform:
   m_GameObject: {fileID: 330585543}
   serializedVersion: 2
   m_LocalRotation: {x: 0, y: 0, z: 0, w: 1}
-  m_LocalPosition: {x: 0, y: 1, z: -10}
+  m_LocalPosition: {x: 0, y: -0.13, z: -10}
   m_LocalScale: {x: 1, y: 1, z: 1}
   m_ConstrainProportionsScale: 0
   m_Children: []
@@ -2189,6 +2191,7 @@ MonoBehaviour:
   wallMask:
     serializedVersion: 2
     m_Bits: 4294967295
+  ceilingJumpPush: 3
   input: {fileID: 0}
   roster: {fileID: 0}
   hitbox: {fileID: 0}
@@ -2307,6 +2310,7 @@ MonoBehaviour:
   slideTilt: 70
   tiltPivotHeight: 0.9
   slideBodyHeight: 0.3
+  ceilingBodyHeight: 1.7
 --- !u!114 &417894324
 MonoBehaviour:
   m_ObjectHideFlags: 0

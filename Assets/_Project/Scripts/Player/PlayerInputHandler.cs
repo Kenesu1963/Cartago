@@ -82,6 +82,7 @@ public class PlayerInputHandler : MonoBehaviour
     private InputAction moveAction;
     private InputAction mouseLookAction;
     private InputAction stickLookAction;
+    private InputAction scrollAction;
 
     private readonly List<RebindEntry> rebindEntries = new List<RebindEntry>();
     private InputActionRebindingExtensions.RebindingOperation activeRebind;
@@ -103,6 +104,19 @@ public class PlayerInputHandler : MonoBehaviour
 
     /// <summary>Right stick, -1..1. This is a rate, so multiply by deltaTime.</summary>
     public Vector2 StickLook => stickLookAction.ReadValue<Vector2>();
+
+    /// <summary>Mouse wheel movement this frame, in notches. Positive = scrolled up.</summary>
+    public float Scroll
+    {
+        get
+        {
+            if (lockCursor && !CursorLocked) return 0f;
+
+            float y = scrollAction.ReadValue<Vector2>().y;
+            if (Mathf.Abs(y) >= 20f) y /= 120f; // some platforms report 120 per notch, others 1
+            return Mathf.Clamp(y, -3f, 3f);
+        }
+    }
 
     public bool CursorLocked => Cursor.lockState == CursorLockMode.Locked;
 
@@ -243,6 +257,9 @@ public class PlayerInputHandler : MonoBehaviour
         mouseLookAction = map.AddAction("MouseLook", InputActionType.Value, "<Mouse>/delta", expectedControlLayout: "Vector2");
         stickLookAction = map.AddAction("StickLook", InputActionType.Value, "<Gamepad>/rightStick", expectedControlLayout: "Vector2");
 
+        // Mouse wheel (web reel). Not rebindable, like the look actions.
+        scrollAction = map.AddAction("Scroll", InputActionType.Value, "<Mouse>/scroll", expectedControlLayout: "Vector2");
+
         // Buttons: name, keyboard/mouse default, gamepad default
         PreviousAbility = AddButton("PreviousAbility", "<Keyboard>/q",   "<Gamepad>/leftShoulder");
         NextAbility = AddButton("NextAbility", "<Keyboard>/e",           "<Gamepad>/rightShoulder");
@@ -312,7 +329,7 @@ public class PlayerInputHandler : MonoBehaviour
 
         foreach (InputAction action in map.actions)
         {
-            if (action == mouseLookAction || action == stickLookAction) continue;
+            if (action == mouseLookAction || action == stickLookAction || action == scrollAction) continue;
 
             var bindings = action.bindings;
             for (int i = 0; i < bindings.Count; i++)

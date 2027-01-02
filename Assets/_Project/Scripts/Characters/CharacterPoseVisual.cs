@@ -4,6 +4,7 @@ using UnityEngine;
 /// Stand-in poses for characters that have no animations yet (static models and placeholders).
 ///   Crouch: the active character is squashed vertically.
 ///   Slide:  the active character leans back and drops close to the ground.
+///   Ceiling: the active character lies flat just under the ceiling, facing it, head first.
 ///
 /// It only changes the transform of the active character object (Edo, Narvaez...), never the
 /// model inside it. When a character gets a real rig and animations, switch this component
@@ -31,6 +32,10 @@ public class CharacterPoseVisual : MonoBehaviour
     [SerializeField] private float tiltPivotHeight = 0.9f;
     [Tooltip("How high that point sits above the ground while sliding, in meters.")]
     [SerializeField] private float slideBodyHeight = 0.3f;
+
+    [Header("Ceiling crawl")]
+    [Tooltip("Height of the body's middle above the feet while on a ceiling. Higher = closer to the ceiling.")]
+    [SerializeField] private float ceilingBodyHeight = 1.7f;
 
     private Vector3[] restPositions;
     private Quaternion[] restRotations;
@@ -69,10 +74,12 @@ public class CharacterPoseVisual : MonoBehaviour
         float scaleY = Mathf.Lerp(1f, crouchScaleY, pureCrouch);
         float scaleXZ = Mathf.Lerp(1f, crouchScaleXZ, pureCrouch);
 
-        // Lean back (negative X rotation) around the hips, then drop the body to the ground.
-        Quaternion tilt = Quaternion.Euler(-slideTilt * slide, 0f, 0f);
+        // Lean back (negative X rotation) around the hips, then move the body down (slide) or up (ceiling).
+        float ceiling = player.CeilingBlend;
+        Quaternion tilt = Quaternion.Euler(-slideTilt * slide - 90f * ceiling, 0f, 0f);
         Vector3 pivot = new Vector3(0f, tiltPivotHeight, 0f);
-        Vector3 offset = (pivot - tilt * pivot) - Vector3.up * ((tiltPivotHeight - slideBodyHeight) * slide);
+        float lift = (ceilingBodyHeight - tiltPivotHeight) * ceiling - (tiltPivotHeight - slideBodyHeight) * slide;
+        Vector3 offset = (pivot - tilt * pivot) + Vector3.up * lift;
 
         Transform t = character.transform;
         t.localScale = Vector3.Scale(restScales[index], new Vector3(scaleXZ, scaleY, scaleXZ));
