@@ -37,6 +37,7 @@ public class CharacterPoseVisual : MonoBehaviour
     [Tooltip("Height of the body's middle above the feet while on a ceiling. Higher = closer to the ceiling.")]
     [SerializeField] private float ceilingBodyHeight = 1.7f;
 
+    private CharacterController body;
     private Vector3[] restPositions;
     private Quaternion[] restRotations;
     private Vector3[] restScales;
@@ -45,6 +46,7 @@ public class CharacterPoseVisual : MonoBehaviour
     {
         if (player == null) player = GetComponent<PlayerController>();
         if (roster == null) roster = GetComponent<PlayerCharacterRoster>();
+        body = GetComponent<CharacterController>();
     }
 
     private void Start()
@@ -77,8 +79,11 @@ public class CharacterPoseVisual : MonoBehaviour
         // Lean back (negative X rotation) around the hips, then move the body down (slide) or up (ceiling).
         float ceiling = player.CeilingBlend;
         Quaternion tilt = Quaternion.Euler(-slideTilt * slide - 90f * ceiling, 0f, 0f);
-        Vector3 pivot = new Vector3(0f, tiltPivotHeight, 0f);
+        // All heights are measured from the feet. The object's origin may be in the middle of the body.
+        float feet = body != null ? body.center.y - body.height * 0.5f : 0f;
+        Vector3 pivot = new Vector3(0f, feet + tiltPivotHeight, 0f);
         float lift = (ceilingBodyHeight - tiltPivotHeight) * ceiling - (tiltPivotHeight - slideBodyHeight) * slide;
+        lift += feet * (1f - scaleY); // squash toward the feet, not the origin
         Vector3 offset = (pivot - tilt * pivot) + Vector3.up * lift;
 
         Transform t = character.transform;

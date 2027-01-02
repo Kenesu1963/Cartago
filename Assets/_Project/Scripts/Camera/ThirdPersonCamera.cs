@@ -16,6 +16,9 @@ using UnityEngine;
 /// narrows, the camera moves closer and look sensitivity drops a little. All aim settings live on this
 /// component, so every character gets the same zoom.
 ///
+/// DISTANCE: the mouse wheel moves the camera closer (scroll up) or farther (scroll down). While you hang
+/// from a web the wheel changes the web length instead.
+///
 /// RUN: while the player runs or slides the camera zooms out slightly (wider view, a bit further back).
 /// CROUCH: the camera lowers with the character.
 /// Characters that use right click for an ability (Edo's web swing) do not zoom when aiming.
@@ -31,11 +34,20 @@ public class ThirdPersonCamera : MonoBehaviour
     [SerializeField] private PlayerInputHandler input;
 
     [Header("Framing")]
-    [Tooltip("Point the camera orbits, relative to the target's feet (about head height).")]
-    [SerializeField] private Vector3 pivotOffset = new Vector3(0f, 1.6f, 0f);
+    [Tooltip("Height of the point the camera orbits (where the crosshair sits), in meters above the FEET. About 1.9 = head.")]
+    [SerializeField] private float headHeight = 1.9f;
     [Tooltip("Sideways offset. Positive = camera sits over the right shoulder.")]
     [SerializeField] private float shoulderOffset = 0.7f;
-    [SerializeField] private float distance = 3.5f;
+    [Tooltip("Camera distance when the game starts.")]
+    [SerializeField] private float defaultDistance = 2.7f;
+
+    [Header("Mouse wheel zoom")]
+    [SerializeField] private float closestDistance = 2f;
+    [SerializeField] private float farthestDistance = 4.5f;
+    [Tooltip("Distance change per wheel notch (meters).")]
+    [SerializeField] private float zoomStep = 0.35f;
+    [Tooltip("How fast the camera glides to the new distance.")]
+    [SerializeField] private float zoomSmoothing = 12f;
 
     [Header("Aim / Zoom (hold right mouse / left trigger)")]
     [Tooltip("How much the view zooms in while aiming. 1 = no zoom, 2 = twice as close. Same for every character.")]
@@ -93,7 +105,10 @@ public class ThirdPersonCamera : MonoBehaviour
     private float baseFieldOfView;
     private float aimBlend;
     private PlayerController player;
+    private CharacterController body;
     private float runBlend;
+    private float wantedDistance;   // chosen with the mouse wheel
+    private float smoothedDistance;
 
     private float yaw;
     private float pitch;            // where you LOOK (negative = up)
@@ -119,6 +134,7 @@ public class ThirdPersonCamera : MonoBehaviour
         if (input == null) input = FindFirstObjectByType<PlayerInputHandler>();
         if (target == null && input != null) target = input.transform;
         if (target != null) player = target.GetComponent<PlayerController>();
+        if (target != null) body = target.GetComponent<CharacterController>();
 
         if (target == null || input == null)
             Debug.LogError("ThirdPersonCamera: needs a Target and a PlayerInputHandler in the scene.", this);
@@ -127,9 +143,10 @@ public class ThirdPersonCamera : MonoBehaviour
     private void Start()
     {
         yaw = target != null ? target.eulerAngles.y : transform.eulerAngles.y;
-        pitch = 15f;
+        pitch = 8f;
         currentShoulder = shoulderOffset;
-        currentArm = distance;
+        wantedDistance = smoothedDistance = Mathf.Clamp(defaultDistance, closestDistance, farthestDistance);
+        currentArm = wantedDistance;
     }
 
     private void OnDisable()
@@ -158,6 +175,11 @@ public class ThirdPersonCamera : MonoBehaviour
 
         ApplyFieldOfView();
 
+        // Mouse wheel: closer or farther. While a web is attached the wheel belongs to the web.
+        if (player == null || !player.IsMovementOverridden)
+            wantedDistance = Mathf.Clamp(wantedDistance - input.Scroll * zoomStep, closestDistance, farthestDistance);
+        smoothedDistance = Mathf.Lerp(smoothedDistance, wantedDistance, 1f - Mathf.Exp(-zoomSmoothing * dt));
+
         // Slower look while aiming makes small adjustments easier.
         float sensitivityScale = Mathf.Lerp(1f, aimSensitivity, aimBlend);
 
@@ -185,17 +207,20 @@ public class ThirdPersonCamera : MonoBehaviour
         if (target == null) return;
 
         // The camera pivot follows the character's current height (lower when crouching or sliding).
-        Vector3 offset = pivotOffset;
-        if (player != null) offset.y *= player.HeightRatio;
+        // Measured from the feet, wherever the object's origin is.
+        float feet = body != null ? body.center.y - body.height * 0.5f : 0f;
+        float ratio = player != null ? player.HeightRatio : 1f;
+        Vector3 offset = new Vector3(0f, feet + headHeight * ratio, 0f);
         Vector3 pivot = target.position + offset;
 
         // Blend the framing toward the aim framing.
         float wantedShoulder = Mathf.Lerp(shoulderOffset, aimShoulderOffset, aimBlend);
-        float wantedArm = Mathf.Lerp(distance + runDistanceBoost * runBlend, aimDistance, aimBlend);
+        float wantedArm = Mathf.Lerp(smoothedDistance + runDistanceBoost * runBlend,
+            Mathf.Min(aimDistance, smoothedDistance), aimBlend); // aiming never moves the camera farther out
 
         // Where the camera ORBITS is limited so it stays above the ground and below straight overhead.
         // Where it LOOKS is not: past the orbit limits only the view turns.
-        float lowestOrbit = Mathf.Asin(Mathf.Clamp((minCameraHeight - offset.y) / Mathf.Max(0.1f, wantedArm), -1f, 1f)) * Mathf.Rad2Deg;
+        float lowestOrbit = Mathf.Asin(Mathf.Clamp((feet + minCameraHeight - offset.y) / Mathf.Max(0.1f, wantedArm), -1f, 1f)) * Mathf.Rad2Deg;
         float orbitPitch = Mathf.Clamp(pitch, lowestOrbit, maxOrbitPitch);
 
         Quaternion orbitRotation = Quaternion.Euler(orbitPitch, yaw, 0f);
