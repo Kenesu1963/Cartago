@@ -4,7 +4,7 @@ using UnityEngine;
 /// <summary>
 /// Edo's Webbed Shooter. Tap right click (left trigger) for a regular web, or hold up to 3 seconds for a wider one.
 /// Anchors stick to what is around the crosshair and the silk settles between them (see SpiderSilk).
-/// While holding, dots show where the anchors will hook.
+/// A tap throws blind: each anchor finds its own hold in flight. Holding shows where they will hook.
 /// </summary>
 [DefaultExecutionOrder(-10)]
 public class WebbedShooterAbility : CharacterAbility
@@ -21,7 +21,7 @@ public class WebbedShooterAbility : CharacterAbility
     [SerializeField] private float maxAnchorReach = 7f;
     [SerializeField, Range(5f, 150f)] private float range = 100f;
     [Tooltip("How fast the web flies (m/s).")]
-    [SerializeField] private float shotSpeed = 30f;
+    [SerializeField] private float shotSpeed = 55f;
     [SerializeField] private float cooldown = 0.25f;
     [Tooltip("A press this close to the end of the cooldown still counts (seconds).")]
     [SerializeField] private float pressBuffer = 0.2f;
@@ -157,6 +157,7 @@ public class WebbedShooterAbility : CharacterAbility
                 Remove(web);
             }
         }
+        Trim();
     }
 
     private float Radius => Mathf.Lerp(tapRadius, chargedRadius, Charge);
@@ -181,7 +182,7 @@ public class WebbedShooterAbility : CharacterAbility
         {
             Vector3 screen = aimCamera.WorldToScreenPoint(point);
             if (screen.z <= 0f) continue;
-            GUI.DrawTexture(new Rect(screen.x - 3f, Screen.height - screen.y - 3f, 6f, 6f), Texture2D.whiteTexture);
+            GUI.DrawTexture(new Rect(screen.x - 2f, Screen.height - screen.y - 2f, 4f, 4f), Texture2D.whiteTexture);
         }
 
         // Charge bar under the crosshair
@@ -198,18 +199,20 @@ public class WebbedShooterAbility : CharacterAbility
     {
         Web web = CreateWeb();
         web.silk.Launch(web.mesh, Hand, AimRay, range, radius, maxAnchorReach, anchorCount,
-                        shotSpeed, threadWidth, silkColor, Probe);
+                        shotSpeed, threadWidth, silkColor, Probe, Charge <= 0f);
         web.renderer.enabled = true;
         cooldownTimer = cooldown;
-        if (web.silk.Attached) Trim(); // a miss never costs you an older web
     }
 
     private void Trim()
     {
-        while (webs.Count > Mathf.Max(1, maxWebs))
+        // Only webs that took hold count, so a miss never costs you an older one.
+        int held = 0;
+        for (int i = webs.Count - 1; i >= 0; i--)
         {
-            Remove(webs[0]);
-            webs.RemoveAt(0);
+            if (!webs[i].silk.Attached || ++held <= Mathf.Max(1, maxWebs)) continue;
+            Remove(webs[i]);
+            webs.RemoveAt(i);
         }
     }
 
