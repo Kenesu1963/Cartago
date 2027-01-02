@@ -14,6 +14,7 @@ using UnityEngine;
 ///     along your swing direction while your feet are still on the floor. That is what gets you moving.
 ///   - In the air there is no boost. The swing is pure momentum and gravity. The rope does not stretch:
 ///     while it is taut you travel on a circle around the anchor. Catching a slack rope keeps part of your speed.
+///   - ATTACH PULL: right after the web connects it gets a bit shorter, which tugs you into the swing.
 ///   While swinging: gravity swings you like a pendulum, the rope never lets you get further than its
 ///   length, and WASD steers a little. The rope only reels itself in while your feet are on the ground.
 ///   MOUSE WHEEL: scroll down to reel in (shorter), scroll up to let out (longer). Once you use the wheel,
@@ -91,6 +92,12 @@ public class WebSwingAbility : CharacterAbility, IMovementOverride
     [Tooltip("Height of the point on your body the rope pulls on (meters above the feet).")]
     [SerializeField] private float ropeHeight = 1f;
 
+    [Header("Attach pull (the web shortens right after it connects)")]
+    [Tooltip("Fraction of the web length taken in. 0 = off.")]
+    [SerializeField, Range(0f, 0.4f)] private float attachShorten = 0.12f;
+    [Tooltip("Never takes in more than this (meters), so long webs do not yank too hard.")]
+    [SerializeField] private float attachShortenMax = 3f;
+
     [Header("Mouse wheel reel")]
     [Tooltip("How much one wheel notch changes the rope length (meters). The longest rope is Web Range.")]
     [SerializeField] private float scrollStep = 2f;
@@ -138,6 +145,7 @@ public class WebSwingAbility : CharacterAbility, IMovementOverride
     private float cooldownTimer;
     private float pendingReel;        // wheel movement not applied yet (m, negative = shorten)
     private float reelPullSpeed;      // inward speed added by the reel last frame
+    private float reelStartInward;    // speed toward the anchor you already had when the reel started
     private bool manualReel;          // the wheel was used on this web: no more ground reel
     private const float MaxRopeCorrection = 12f; // fastest the rope drags you back inside its length (m/s)
 
@@ -278,6 +286,7 @@ public class WebSwingAbility : CharacterAbility, IMovementOverride
             if (swingMode)
             {
                 justAttached = true;
+                pendingReel = -Mathf.Min(ropeLength * attachShorten, attachShortenMax); // the attach pull
                 attachedFromGround = player.IsGrounded; // the boost only exists when you start from the ground
                 pulling = false;
             }
@@ -429,11 +438,15 @@ public class WebSwingAbility : CharacterAbility, IMovementOverride
         if (onGround && !manualReel)
             ropeLength = Mathf.MoveTowards(ropeLength, minRopeLength, groundReelSpeed * dt);
 
-        float reelInSpeed = ApplyScrollReel(distance, dt);
+        float reelInSpeed = ApplyReel(distance, dt);
+        float inward = Vector3.Dot(velocity, ropeDir);
 
-        // A wheel notch just finished: take away the speed toward the anchor that it gave you.
+        if (reelInSpeed > 0f && reelPullSpeed <= 0f)
+            reelStartInward = Mathf.Max(0f, inward);
+
+        // A reel just finished: take away the speed toward the anchor that it gave you, but none you had before.
         if (reelInSpeed <= 0f && reelPullSpeed > 0f)
-            velocity -= ropeDir * Mathf.Clamp(Vector3.Dot(velocity, ropeDir), 0f, reelPullSpeed);
+            velocity -= ropeDir * Mathf.Clamp(inward - reelStartInward, 0f, reelPullSpeed);
         reelPullSpeed = reelInSpeed;
 
         // A touch of air resistance, and a soft speed limit: faster than the limit eases back instead of snapping.
@@ -470,15 +483,17 @@ public class WebSwingAbility : CharacterAbility, IMovementOverride
         float swingSpeed = Vector3.ProjectOnPlane(velocity, ropeDir).magnitude;
         if (swingSpeed > 2f)
         {
-            float caught = Mathf.Min(velocity.magnitude, swingSpeed * 1.5f);
+            // Only speed pulling AWAY from the anchor can be caught. Speed toward it (reeling) must not add to the swing.
+            float away = Mathf.Max(0f, -Vector3.Dot(velocity, ropeDir));
+            float caught = Mathf.Min(Mathf.Sqrt(swingSpeed * swingSpeed + away * away), swingSpeed * 1.5f);
             around = around.normalized * Mathf.Lerp(swingSpeed, caught, ropeCatchKeep);
         }
 
         return around + ropeDir * toward;
     }
 
-    /// <summary>Moves the rope length by the pending wheel input. Returns how fast you should be pulled in.</summary>
-    private float ApplyScrollReel(float distance, float dt)
+    /// <summary>Moves the rope length by the pending amount (attach pull or mouse wheel). Returns how fast you should be pulled in.</summary>
+    private float ApplyReel(float distance, float dt)
     {
         if (pendingReel == 0f || dt <= 0f) return 0f;
 
