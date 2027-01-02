@@ -28,17 +28,32 @@ public class SpiderSilk
     private readonly List<Vector2Int> links = new List<Vector2Int>();
     private readonly List<float> rest = new List<float>();
     private readonly List<Vector2Int> threads = new List<Vector2Int>(); // the links you can see
+    private readonly List<bool> spoke = new List<bool>();
+    private float[] tightness;
     private Vector3[] vertices;
     private float thickness, speed, travelled, longest, clock;
     private int columns;
+    private Color silk;
+
+    // Tapped shot: nothing is aimed in advance, each anchor finds its own hold in flight.
+    private bool seeking;
+    private Ray flight;
+    private Vector3[] sides;                // which way each anchor spreads
+    private bool[] hooked;
+    private float spread, reachLimit, webRadius;
+    private readonly List<Vector3> path = new List<Vector3>(); // pairs of points: what gets drawn once settled
+
     private int steps;
 
     public bool Attached { get; private set; }
     public bool Done { get; private set; }
 
     public void Launch(Mesh mesh, Vector3 from, Ray aim, float range, float radius, float maxReach, int anchorCount,
-                       float shotSpeed, float width, Color color, Probe probe)
+                       float shotSpeed, float width, Color color, Probe probe, bool seek = false)
     {
+        silk = color;
+        seeking = seek;
+        webRadius = radius;
         hand = from;
         speed = shotSpeed;
         thickness = width * 0.5f;
@@ -46,8 +61,9 @@ public class SpiderSilk
         var anchors = new List<Vector3>();
         var angles = new List<float>();
         var surfaces = new List<Vector3>();
-        Attached = FindHooks(from, aim, range, radius, maxReach, anchorCount, probe,
-                             anchors, surfaces, angles, out Vector3 target);
+        Vector3 target = from + aim.direction * radius;
+        Attached = !seek && FindHooks(from, aim, range, radius, maxReach, anchorCount, probe,
+                                      anchors, surfaces, angles, out target);
 
         if (!Attached) // nothing to hold: a round web that flies and vanishes
         {
@@ -73,7 +89,23 @@ public class SpiderSilk
         foreach (Vector3 hook in hooks) longest = Mathf.Max(longest, Vector3.Distance(hand, hook));
         for (int i = 0; i < pos.Length; i++) pos[i] = prev[i] = hand;
 
-        BuildMesh(mesh, color);
+        if (seeking)
+        {
+            flight = aim;
+            Quaternion look = Quaternion.LookRotation(aim.direction);
+            sides = new Vector3[hooks.Length];
+            hooked = new bool[hooks.Length];
+            for (int i = 0; i < hooks.Length; i++)
+            {
+                sides[i] = look * new Vector3(Mathf.Cos(angles[i]), Mathf.Sin(angles[i]), 0f);
+                tips[i] = hand;
+            }
+            spread = Mathf.Max(2f, radius * 1.5f); // length of the cone
+            reachLimit = Mathf.Min(range, MissDistance);
+            longest = float.MaxValue;              // unknown until the anchors have landed
+        }
+
+        BuildMesh(mesh, threads.Count + hooks.Length * MarkLines);
     }
 
     /// <summary>
@@ -133,11 +165,16 @@ public class SpiderSilk
     {
         travelled += speed * Step;
 
+        if (seeking) Seek(probe);
+
         Vector3 center = Vector3.zero;
         for (int i = 0; i < hooks.Length; i++)
         {
-            float length = Mathf.Max(Vector3.Distance(hand, hooks[i]), 0.01f);
-            tips[i] = Vector3.Lerp(hand, hooks[i], travelled / length);
+            if (!seeking)
+            {
+                float length = Mathf.Max(Vector3.Distance(hand, hooks[i]), 0.01f);
+                tips[i] = Vector3.Lerp(hand, hooks[i], travelled / length);
+            }
             center += tips[i] / hooks.Length;
         }
 
@@ -150,7 +187,65 @@ public class SpiderSilk
         }
         CollidePoints(probe); // silk catches on whatever it is dragged into
 
-        if (!Attached && travelled >= Mathf.Min(longest, MissDistance)) Done = true;
+        if (seeking && travelled >= reachLimit) Land();
+        else if (!seeking && !Attached && travelled >= Mathf.Min(longest, MissDistance)) Done = true;
+    }
+
+    // Anchors spread out in a cone, then carry straight on as a cylinder until they hit something.
+    private void Seek(Probe probe)
+    {
+        float open = Mathf.Clamp01(travelled / spread);
+        float start = Vector3.Dot(hand - flight.origin, flight.direction);
+        Vector3 axis = flight.GetPoint(start + travelled);
+        axis += (hand - flight.GetPoint(start)) * (1f - open); // eases from the hand onto the crosshair line
+
+        int count = 0;
+        for (int i = 0; i < hooks.Length; i++)
+        {
+            if (!hooked[i])
+            {
+                Vector3 next = axis + sides[i] * (webRadius * open);
+                Vector3 move = next - tips[i];
+                float length = move.magnitude;
+                if (length > 0.001f && probe(tips[i], move / length, length, out RaycastHit hit))
+                {
+                    hooked[i] = true;
+                    normals[i] = hit.normal;
+                    tips[i] = hooks[i] = hit.point + hit.normal * Skin;
+                }
+                else tips[i] = next;
+            }
+            if (hooked[i]) count++;
+        }
+
+        // Once the web has something to hang from, the stragglers don't get to fly on forever.
+        if (count >= 1) reachLimit = Mathf.Min(reachLimit, travelled + webRadius * 2f + 1f);
+        if (count == hooks.Length) reachLimit = travelled;
+    }
+
+    // The flight is over: tension the silk to fit wherever the anchors ended up.
+    private void Land()
+    {
+        seeking = false;
+        longest = travelled;
+
+        Vector3 center = Vector3.zero;
+        int count = 0;
+        for (int i = 0; i < hooks.Length; i++)
+            if (hooked[i]) { center += hooks[i]; count++; }
+
+        Attached = count >= 3;
+        if (!Attached) { Done = true; return; }
+        center = center / count;
+
+        var shape = new List<Vector3>();
+        for (int i = 0; i < hooks.Length; i++)
+        {
+            if (!hooked[i]) hooks[i] = center + sides[i] * webRadius; // a loose end: it dangles
+            shape.Add(hooks[i]);
+            pinned[1 + (Rows - 1) * columns + i * PerSlice] = hooked[i];
+        }
+        Shape(shape);
     }
 
     private void Settle(Probe probe)
@@ -194,7 +289,10 @@ public class SpiderSilk
         // Stop as soon as the silk is still.
         Done = steps >= MaxSteps || (steps > 20 && moved < 0.004f * 0.004f);
         if (Done)
-            for (int pass = 0; pass < 4; pass++) CollideThreads(probe, true); // nothing is left poking through
+        {
+            for (int pass = 0; pass < 6; pass++) CollideThreads(probe, true);
+            Seal(probe); // whatever still cuts through something is routed around it
+        }
     }
 
     // Ring points hang between their two spokes, bowing toward the center.
@@ -318,6 +416,100 @@ public class SpiderSilk
         prev[i] = pos[i];
     }
 
+    // Lays every thread around geometry, adding a hook wherever a spoke has to bend.
+    private void Seal(Probe probe)
+    {
+        path.Clear();
+        var bends = new List<(Vector3 point, Vector3 normal)>();
+
+        for (int i = 0; i < threads.Count; i++)
+            Route(pos[threads[i].x], pos[threads[i].y], 4, probe, spoke[i] ? bends : null);
+
+        for (int i = 0; i < hooks.Length; i++)
+            if (hooked == null || hooked[i]) Mark(hooks[i], normals[i], i, MarkSize);
+        for (int i = 0; i < bends.Count; i++) Mark(bends[i].point, bends[i].normal, i, MarkSize * 0.7f);
+    }
+
+    private void Route(Vector3 a, Vector3 b, int depth, Probe probe, List<(Vector3, Vector3)> bends)
+    {
+        Vector3 d = b - a;
+        float length = d.magnitude;
+        if (length < 0.001f) return;
+        Vector3 direction = d / length;
+
+        bool fromA = probe(a, direction, length, out RaycastHit first);
+        bool fromB = probe(b, -direction, length, out RaycastHit second);
+
+        if (!fromA && !fromB) { path.Add(a); path.Add(b); return; }
+
+        // One end is buried: draw up to the surface only.
+        if (!fromB) { path.Add(a); path.Add(first.point + first.normal * Skin); return; }
+        if (!fromA) { path.Add(b); path.Add(second.point + second.normal * Skin); return; }
+
+        if (depth <= 0) // can't get round it: stop at both surfaces
+        {
+            path.Add(a); path.Add(first.point + first.normal * Skin);
+            path.Add(b); path.Add(second.point + second.normal * Skin);
+            return;
+        }
+
+        Vector3 n1 = first.normal, n2 = second.normal;
+        float k = Vector3.Dot(n1, n2);
+
+        if (k < -0.95f) // straight through: go over the nearest side
+        {
+            Vector3 u = Vector3.Cross(n1, Mathf.Abs(n1.y) < 0.9f ? Vector3.up : Vector3.right).normalized;
+            Vector3 w = Vector3.Cross(n1, u);
+            Vector3 p = first.point + n1 * Skin, q = second.point + n2 * Skin;
+
+            for (float distance = 0.1f; distance <= 2f; distance += 0.1f)
+                for (int side = 0; side < 4; side++)
+                {
+                    Vector3 offset = (side < 2 ? u : w) * (side % 2 == 0 ? distance : -distance);
+                    Vector3 across = q - p;
+                    if (probe(p + offset, across.normalized, across.magnitude, out _) ||
+                        probe(q + offset, -across.normalized, across.magnitude, out _)) continue;
+
+                    Route(a, p + offset, depth - 1, probe, bends);
+                    Route(p + offset, q + offset, depth - 1, probe, bends);
+                    Route(q + offset, b, depth - 1, probe, bends);
+                    return;
+                }
+            Route(a, p, 0, probe, bends);
+            Route(q, b, 0, probe, bends);
+            return;
+        }
+
+        Vector3 middle = (first.point + second.point) * 0.5f;
+        Vector3 corner = middle + n1 * Skin; // curved surface
+        if (k <= 0.95f)
+        {
+            float r1 = Vector3.Dot(n1, first.point - middle);
+            float r2 = Vector3.Dot(n2, second.point - middle);
+            corner = middle + n1 * ((r1 - k * r2) / (1f - k * k)) + n2 * ((r2 - k * r1) / (1f - k * k))
+                            + (n1 + n2).normalized * Skin;
+        }
+        corner = a + d * 0.5f + Vector3.ClampMagnitude(corner - (a + d * 0.5f), length); // never a wild spike
+
+        bends?.Add((corner, (n1 + n2).normalized));
+        Route(a, corner, depth - 1, probe, bends);
+        Route(corner, b, depth - 1, probe, bends);
+    }
+
+    private void Mark(Vector3 at, Vector3 normal, int turn, float size)
+    {
+        Vector3 u = Vector3.Cross(normal, Mathf.Abs(normal.y) < 0.9f ? Vector3.up : Vector3.right).normalized;
+        Vector3 w = Vector3.Cross(normal, u);
+
+        for (int m = 0; m < MarkLines; m++)
+        {
+            float angle = (m + turn * 0.37f) * Mathf.PI / MarkLines;
+            Vector3 half = (u * Mathf.Cos(angle) + w * Mathf.Sin(angle)) * (size * 0.5f);
+            path.Add(at - half);
+            path.Add(at + half);
+        }
+    }
+
     private static bool FindTarget(Ray aim, float range, float radius, Quaternion view, Probe probe,
                                    out Vector3 target, out Vector3 normal)
     {
@@ -396,11 +588,14 @@ public class SpiderSilk
             if (m % PerSlice == 0) pinned[Node(Rows, m)] = true;
         }
 
-        void Link(int a, int b, float tightness)
+        var factors = new List<float>();
+        void Link(int a, int b, float tight)
         {
             links.Add(new Vector2Int(a, b));
-            rest.Add(Vector3.Distance(end[a], end[b]) * tightness);
+            rest.Add(Vector3.Distance(end[a], end[b]) * tight);
+            factors.Add(tight);
             threads.Add(new Vector2Int(a, b));
+            spoke.Add(tight == SpokeTightness);
         }
 
         for (int m = 0; m < columns; m++)
@@ -419,15 +614,33 @@ public class SpiderSilk
                 }
             }
         }
+
+        tightness = factors.ToArray();
     }
 
-    private void BuildMesh(Mesh mesh, Color color)
+    // Rest lengths for a web stretched flat between these anchors.
+    private void Shape(List<Vector3> anchors)
     {
-        int segments = threads.Count + hooks.Length * MarkLines;
+        int n = anchors.Count;
+        Vector3 center = Vector3.zero;
+        foreach (Vector3 a in anchors) center += a / n;
+
+        end[0] = center;
+        for (int i = 1; i < end.Length; i++)
+        {
+            Vector3 rim = Vector3.Lerp(anchors[slices[i]], anchors[(slices[i] + 1) % n], across[i]);
+            end[i] = Vector3.Lerp(center, rim, outward[i]);
+        }
+        for (int l = 0; l < links.Count; l++)
+            rest[l] = Vector3.Distance(end[links[l].x], end[links[l].y]) * tightness[l];
+    }
+
+    private void BuildMesh(Mesh mesh, int segments)
+    {
         vertices = new Vector3[segments * Sides * 2];
         var colors = new Color[vertices.Length];
         var triangles = new int[segments * Sides * 6];
-        for (int i = 0; i < vertices.Length; i++) { vertices[i] = hand; colors[i] = color; }
+        for (int i = 0; i < vertices.Length; i++) { vertices[i] = hand; colors[i] = silk; }
 
         int t = 0;
         for (int thread = 0; thread < segments; thread++)
@@ -451,23 +664,31 @@ public class SpiderSilk
     {
         int v = 0;
 
-        // Points with no thread (the inside of a missing slice) are never drawn.
-        foreach (Vector2Int thread in threads) Segment(ref v, pos[thread.x], pos[thread.y]);
-
-        for (int i = 0; i < hooks.Length; i++)
+        if (Done && Attached) // settled: the routed threads
         {
-            // A small star on the surface, once this anchor has arrived.
-            bool landed = Attached && travelled >= Vector3.Distance(hand, hooks[i]);
-            Vector3 n = normals[i];
-            Vector3 u = Vector3.Cross(n, Mathf.Abs(n.y) < 0.9f ? Vector3.up : Vector3.right).normalized;
-            Vector3 w = Vector3.Cross(n, u);
+            BuildMesh(mesh, path.Count / 2);
+            for (int i = 0; i + 1 < path.Count; i += 2) Segment(ref v, path[i], path[i + 1]);
+        }
+        else
+        {
+            foreach (Vector2Int thread in threads) Segment(ref v, pos[thread.x], pos[thread.y]);
 
-            for (int m = 0; m < MarkLines; m++)
+            for (int i = 0; i < hooks.Length; i++)
             {
-                float angle = (m + i * 0.37f) * Mathf.PI / MarkLines;
-                Vector3 half = landed ? (u * Mathf.Cos(angle) + w * Mathf.Sin(angle)) * (MarkSize * 0.5f) : Vector3.zero;
-                Vector3 at = landed ? hooks[i] : tips[i];
-                Segment(ref v, at - half, at + half);
+                // A small star on the surface, once this anchor has arrived.
+                bool landed = hooked != null ? hooked[i]
+                            : Attached && travelled >= Vector3.Distance(hand, hooks[i]);
+                Vector3 n = normals[i];
+                Vector3 u = Vector3.Cross(n, Mathf.Abs(n.y) < 0.9f ? Vector3.up : Vector3.right).normalized;
+                Vector3 w = Vector3.Cross(n, u);
+
+                for (int m = 0; m < MarkLines; m++)
+                {
+                    float angle = (m + i * 0.37f) * Mathf.PI / MarkLines;
+                    Vector3 half = landed ? (u * Mathf.Cos(angle) + w * Mathf.Sin(angle)) * (MarkSize * 0.5f) : Vector3.zero;
+                    Vector3 at = landed ? hooks[i] : tips[i];
+                    Segment(ref v, at - half, at + half);
+                }
             }
         }
 
